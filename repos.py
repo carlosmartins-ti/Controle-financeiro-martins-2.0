@@ -157,80 +157,10 @@ def add_payment(
     cur = conn.cursor()
 
     try:
-        amount = Decimal(str(amount))
-        installments = max(1, int(installments))
-
-        # Mantido como INTEGER para compatibilidade com a estrutura existente.
-        credit_group = int(datetime.now().timestamp())
-
-        if is_credit and installments > 1:
-            if parcel_type == "total":
-                parcel_value = (amount / installments).quantize(Decimal("0.01"))
-            else:
-                parcel_value = amount.quantize(Decimal("0.01"))
-        else:
-            parcel_value = amount.quantize(Decimal("0.01"))
-
-        base_due = datetime.fromisoformat(str(due_date)).date()
-        purchase_dt = (
-            datetime.fromisoformat(str(purchase_date)).date()
-            if purchase_date else None
+        insert_payment_installments(
+            cur, user_id, description, amount, purchase_date, due_date, category_id,
+            is_credit, installments, parcel_type, int(datetime.now().timestamp()),
         )
-
-        values = []
-
-        for index in range(1, installments + 1):
-            parcel_due = _add_months_safe(base_due, index - 1)
-            parcel_description = (
-                f"{description} ({index}/{installments})"
-                if installments > 1 else description
-            )
-
-            values.append(
-                (
-                    user_id,
-                    parcel_description,
-                    category_id,
-                    parcel_value,
-                    purchase_dt,
-                    parcel_due,
-                    parcel_due.month,
-                    parcel_due.year,
-                    False,
-                    None,
-                    bool(is_credit),
-                    installments,
-                    index,
-                    credit_group,
-                )
-            )
-
-        execute_values(
-            cur,
-            """
-            INSERT INTO payments (
-                user_id,
-                description,
-                category_id,
-                amount,
-                purchase_date,
-                due_date,
-                month,
-                year,
-                paid,
-                paid_date,
-                created_at,
-                is_credit,
-                installments,
-                installment_index,
-                credit_group
-            ) VALUES %s
-            """,
-            values,
-            template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW(),%s,%s,%s,%s)",
-            page_size=100,
-        )
-
         conn.commit()
     except Exception:
         conn.rollback()
@@ -239,6 +169,88 @@ def add_payment(
         cur.close()
         conn.close()
 
+
+def payment_installment_amounts(amount, installments, is_credit, parcel_type, *, preserve_total=False):
+    cent = Decimal("0.01")
+    if is_credit and installments > 1 and parcel_type == "total":
+        if preserve_total:
+            cents, remainder = divmod(int(amount / cent), installments)
+            return [(cents + (index < remainder)) * cent for index in range(installments)]
+        amount /= installments
+    return [amount.quantize(cent)] * installments
+
+
+def insert_payment_installments(
+    cur, user_id, description, amount, purchase_date, due_date, category_id,
+    is_credit, installments, parcel_type, credit_group, *, preserve_total=False,
+):
+    """Insere as parcelas na transação do chamador."""
+    amount = Decimal(str(amount))
+    installments = max(1, int(installments))
+
+    parcel_amounts = payment_installment_amounts(
+        amount, installments, is_credit, parcel_type, preserve_total=preserve_total
+    )
+
+    base_due = datetime.fromisoformat(str(due_date)).date()
+    purchase_dt = (
+        datetime.fromisoformat(str(purchase_date)).date()
+        if purchase_date else None
+    )
+
+    values = []
+
+    for index, parcel_value in enumerate(parcel_amounts, start=1):
+        parcel_due = _add_months_safe(base_due, index - 1)
+        parcel_description = (
+            f"{description} ({index}/{installments})"
+            if installments > 1 else description
+        )
+
+        values.append(
+            (
+                user_id,
+                parcel_description,
+                category_id,
+                parcel_value,
+                purchase_dt,
+                parcel_due,
+                parcel_due.month,
+                parcel_due.year,
+                False,
+                None,
+                bool(is_credit),
+                installments,
+                index,
+                credit_group,
+            )
+        )
+
+    execute_values(
+        cur,
+        """
+        INSERT INTO payments (
+            user_id,
+            description,
+            category_id,
+            amount,
+            purchase_date,
+            due_date,
+            month,
+            year,
+            paid,
+            paid_date,
+            created_at,
+            is_credit,
+            installments,
+            installment_index,
+            credit_group
+        ) VALUES %s
+        """,
+        values,
+        template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW(),%s,%s,%s,%s)",
+        page_size=100,
+    )
 
 
 def get_month_snapshot(user_id, month, year, include_categories=False):

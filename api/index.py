@@ -21,6 +21,7 @@ from auth import (
     admin_reset_password
 )
 import repos
+from telegram_bot import router as telegram_router
 
 ADMIN_USERNAME = "carlos.martins"
 MESES = [
@@ -35,6 +36,7 @@ SECURITY_QUESTIONS = [
 ]
 
 app = FastAPI(title="Controle Financeiro")
+app.include_router(telegram_router)
 from fastapi.responses import PlainTextResponse
 
 @app.get("/google4e0fdb13c7f95daf.html", response_class=PlainTextResponse)

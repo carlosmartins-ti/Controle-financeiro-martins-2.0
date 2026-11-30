@@ -1,0 +1,301 @@
+"""Webhook privado para despesas e consultas do Controle Financeiro."""
+
+import hmac
+import json
+import logging
+import os
+import re
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, HTTPException, Request as WebRequest
+from starlette.concurrency import run_in_threadpool
+
+import repos
+import telegram_ai
+import telegram_store
+
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
+HELP = (
+    "Envie uma despesa por vez. Exemplo: “Gastei R$ 45,90 no mercado ontem”.\n"
+    "Para parcelar: “Comprei um celular por R$ 1.200 em 6x, vence 10/12”.\n"
+    "Confira os dados e toque em Confirmar para lançar a despesa em aberto.\n"
+    "Use /resumo para o mês atual ou /resumo anterior para o anterior."
+)
+CLARIFICATIONS = {
+    "amount": "Qual foi o valor? Reenvie a descrição e o valor em uma única mensagem.",
+    "date": "Qual foi a data? Reenvie a despesa com a data no formato DD/MM/AAAA.",
+    "one_expense": "Envie uma despesa por mensagem para conferir cada lançamento.",
+    "period": "Posso resumir o mês atual ou o anterior. Use /resumo ou /resumo anterior.",
+    "details": "Informe a descrição e o valor. Exemplo: “Gastei R$ 45,90 no mercado ontem”.",
+}
+DRAFT_RESULTS = {
+    "saved": "Despesa registrada em aberto. Confira na tela Despesas.",
+    "cancelled": "Lançamento cancelado.",
+    "already_saved": "Essa despesa já foi registrada.",
+    "already_cancelled": "Esse lançamento já foi cancelado.",
+    "expired": "Essa prévia expirou. Envie a despesa novamente para gerar outra.",
+    "missing_category": "A categoria foi removida. Envie a despesa novamente.",
+}
+
+
+class TelegramUnavailable(Exception):
+    pass
+
+
+def telegram_api(token, method, **payload):
+    request = Request(
+        f"https://api.telegram.org/bot{token}/{method}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            body = json.load(response)
+    except HTTPError as error:
+        try:
+            description = json.load(error).get("description", "")
+        except (TypeError, ValueError):
+            description = ""
+        if error.code == 400 and (
+            (method == "editMessageText" and "message is not modified" in description)
+            or (method == "answerCallbackQuery" and "query is too old" in description)
+        ):
+            return None
+        raise TelegramUnavailable() from None
+    except (URLError, TimeoutError, ValueError):
+        raise TelegramUnavailable() from None
+    if not isinstance(body, dict) or not body.get("ok"):
+        raise TelegramUnavailable()
+    return body.get("result")
+
+
+def brl(amount):
+    digits = f"{amount:,.2f}".translate(str.maketrans(",.", ".,"))
+    return f"R$ {digits}"
+
+
+def summary(user_id, today, *, previous=False):
+    month = today.replace(day=1)
+    if previous:
+        month = (month - timedelta(days=1)).replace(day=1)
+    snapshot = repos.get_month_snapshot(user_id, month.month, month.year)
+    zero = Decimal("0.00")
+    total = sum((row["amount"] for row in snapshot["rows"]), zero)
+    paid = sum((row["amount"] for row in snapshot["rows"] if row["paid"]), zero)
+    income = Decimal(str(snapshot["budget"]["income"]))
+    return (
+        f"Resumo de {month:%m/%Y}\n"
+        f"Renda planejada: {brl(income)}\n"
+        f"Despesas: {brl(total)}\n"
+        f"Pago: {brl(paid)}\n"
+        f"Em aberto: {brl(total - paid)}\n"
+        f"Saldo planejado: {brl(income - total)}"
+    )
+
+
+def match_category(user_id, expense):
+    name = telegram_ai.normalize(expense["category"])
+    categories = {
+        telegram_ai.normalize(row["name"]): row for row in repos.list_categories(user_id)
+    }
+    row = categories.get(telegram_ai.normalize(expense["description"])) or categories.get(name)
+    row = row or categories.get("outros")
+    expense["category_id"] = row["id"] if row else None
+    expense["category"] = row["name"] if row else "Sem categoria"
+
+
+def send_draft(token, chat_id, draft):
+    if draft is None:
+        return
+    if draft["status"] != "pending":
+        telegram_api(token, "sendMessage", chat_id=chat_id, text=DRAFT_RESULTS[f'already_{draft["status"]}'])
+        return
+    if draft["created_at"] + telegram_store.DRAFT_LIFETIME <= datetime.now(LOCAL_ZONE):
+        telegram_api(token, "sendMessage", chat_id=chat_id, text=DRAFT_RESULTS["expired"])
+        return
+
+    expense = draft["expense"]
+    count = expense["installments"]
+    amounts = repos.payment_installment_amounts(
+        Decimal(expense["amount"]), count, count > 1, expense["parcel_type"], preserve_total=True,
+    )
+    purchase = date.fromisoformat(expense["purchase_date"])
+    due = date.fromisoformat(expense["due_date"])
+    value = brl(sum(amounts))
+    if count > 1:
+        smallest, largest = min(amounts), max(amounts)
+        detail = f"{count} × {brl(smallest)}"
+        if smallest != largest:
+            detail = f"{count} parcelas de {brl(smallest)} a {brl(largest)}"
+        value = f"{value} ({detail})"
+    telegram_api(
+        token, "sendMessage", chat_id=chat_id,
+        text=(
+            f"Confirmar despesa?\n\n{expense['description']}\n"
+            f"Valor total: {value}\nCategoria: {expense['category']}\n"
+            f"Compra: {purchase:%d/%m/%Y}\n"
+            f"{'Primeiro vencimento' if count > 1 else 'Vencimento'}: {due:%d/%m/%Y}"
+        ),
+        reply_markup={"inline_keyboard": [[
+            {"text": "Confirmar", "callback_data": f"save:{draft['id']}"},
+            {"text": "Cancelar", "callback_data": f"cancel:{draft['id']}"},
+        ]]},
+    )
+
+
+def process_message(token, bot_id, telegram_id, message):
+    def reply(text):
+        telegram_api(token, "sendMessage", chat_id=telegram_id, text=text)
+
+    content = message.get("text")
+    if not isinstance(content, str) or not content.strip():
+        return
+    content = content.strip()
+    lowered = telegram_ai.normalize(content)
+    if lowered == "/id":
+        reply(f"Seu ID do Telegram é {telegram_id}. Use-o para vincular a conta do app.")
+        return
+
+    user_id = telegram_store.linked_user(telegram_id)
+    if user_id is None:
+        if lowered in {"/start", "/ajuda"}:
+            reply("Sua conta ainda precisa ser vinculada. Envie /id para ver seu ID.")
+        return
+    if lowered in {"/start", "/ajuda"}:
+        reply(HELP)
+        return
+
+    now = datetime.now(LOCAL_ZONE)
+    if lowered in {"/resumo", "/resumo anterior"}:
+        reply(summary(user_id, now.date(), previous=lowered.endswith(" anterior")))
+        return
+    if lowered.startswith("/"):
+        reply(HELP)
+        return
+    if len(content) > 300:
+        reply("Envie uma despesa por vez em até 300 caracteres.")
+        return
+
+    message_id, timestamp = message.get("message_id"), message.get("date")
+    if type(message_id) is not int or type(timestamp) is not int:
+        return
+    if not 0 <= now.timestamp() - timestamp <= 24 * 60 * 60:
+        return
+    draft = telegram_store.find_draft(user_id, telegram_id, bot_id, message_id)
+    if draft is not None:
+        send_draft(token, telegram_id, draft)
+        return
+
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        reply("A interpretação de despesas precisa da chave do Gemini. O comando /resumo está disponível.")
+        return
+    tokens, masked = telegram_ai.masked_tokens(content)
+    model = os.getenv("GEMINI_MODEL", "").strip() or telegram_ai.DEFAULT_MODEL
+    try:
+        result = telegram_ai.ask_gemini(masked, key, model)
+    except telegram_ai.GeminiUnavailable as error:
+        logger.warning("Gemini indisponível%s", " por limite de requisições" if error.quota else "")
+        reply(
+            "O limite do Gemini foi atingido. Tente novamente mais tarde."
+            if error.quota else "A interpretação do Gemini está indisponível. Tente reenviar a mensagem mais tarde."
+        )
+        return
+
+    intent = result.get("intent")
+    today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
+    if intent == "summary" and result.get("period") in {"current", "previous"}:
+        reply(summary(user_id, today, previous=result["period"] == "previous"))
+        return
+    if intent in {"clarify", "summary"}:
+        reason = result.get("missing", "period" if intent == "summary" else "details")
+        reply(CLARIFICATIONS.get(str(reason), CLARIFICATIONS["details"]))
+        return
+    if intent != "expense":
+        reply(HELP)
+        return
+    try:
+        expense = telegram_ai.expense_from_result(result, tokens, today)
+    except (ValueError, TypeError, OverflowError):
+        reply(
+            "Revise o valor, as parcelas e as datas e reenvie a despesa. "
+            "Exemplo: “Celular por R$ 1.200 em 6x, vence 10/12/2026”."
+        )
+        return
+    match_category(user_id, expense)
+    draft = telegram_store.save_draft(user_id, telegram_id, bot_id, message_id, expense)
+    send_draft(token, telegram_id, draft)
+
+
+def process_update(token, update):
+    callback = update.get("callback_query")
+    message = callback.get("message", {}) if callback else update.get("message", {})
+    sender = callback.get("from", {}) if callback else message.get("from", {})
+    chat = message.get("chat", {})
+    telegram_id = sender.get("id")
+    if (
+        chat.get("type") != "private"
+        or type(telegram_id) is not int
+        or telegram_id != chat.get("id")
+        or sender.get("is_bot")
+    ):
+        return
+
+    bot_id = int(token.partition(":")[0])
+    if not callback:
+        process_message(token, bot_id, telegram_id, message)
+        return
+
+    match = re.fullmatch(r"(save|cancel):([0-9]{1,10})", callback.get("data") or "")
+    user_id = telegram_store.linked_user(telegram_id)
+    if not match or user_id is None:
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        return
+
+    action, raw_draft_id = match.groups()
+    result = telegram_store.resolve_draft(
+        user_id, telegram_id, bot_id, int(raw_draft_id), confirm=action == "save",
+    )
+    telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+    if result == "already_saved":
+        result = "saved"
+    elif result == "already_cancelled":
+        result = "cancelled"
+    telegram_api(
+        token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
+        text=DRAFT_RESULTS[result], reply_markup={"inline_keyboard": []},
+    )
+
+
+@router.post("/telegram/webhook", include_in_schema=False)
+async def telegram_webhook(request: WebRequest):
+    secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if (
+        not re.fullmatch(r"[0-9]{1,16}:[A-Za-z0-9_-]+", token)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", secret)
+    ):
+        raise HTTPException(status_code=404)
+    provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(provided.encode(), secret.encode()):
+        raise HTTPException(status_code=403)
+    try:
+        update = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400) from None
+    if not isinstance(update, dict):
+        raise HTTPException(status_code=400)
+    try:
+        await run_in_threadpool(process_update, token, update)
+    except Exception as error:
+        # O tipo ajuda a diagnosticar sem registrar mensagens, credenciais ou dados financeiros.
+        logger.error("Falha no webhook do Telegram (%s)", type(error).__name__)
+        raise HTTPException(status_code=503) from None
+    return {"ok": True}
