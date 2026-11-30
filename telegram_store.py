@@ -36,6 +36,53 @@ def linked_user(telegram_id):
         return row["id"] if row else None
 
 
+def current_link_version(user_id, telegram_id):
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT (EXTRACT(EPOCH FROM telegram_verified_at) * 1000000)::bigint::text AS version
+            FROM users
+            WHERE id = %s AND telegram_id = %s AND telegram_verified_at IS NOT NULL
+              AND NOT COALESCE(is_superuser, FALSE)
+            """,
+            (user_id, telegram_id),
+        )
+        row = cur.fetchone()
+        return row["version"] if row else None
+
+
+def sign_out(user_id, telegram_id, bot_id, version):
+    with transaction() as cur:
+        cur.execute(
+            "SELECT 1 FROM telegram_link_challenges WHERE bot_id = %s AND telegram_id = %s FOR UPDATE",
+            (bot_id, telegram_id),
+        )
+        cur.execute(
+            """
+            UPDATE users SET telegram_id = NULL, telegram_verified_at = NULL
+            WHERE id = %s AND telegram_id = %s
+              AND (EXTRACT(EPOCH FROM telegram_verified_at) * 1000000)::bigint = %s
+              AND NOT COALESCE(is_superuser, FALSE)
+            RETURNING id
+            """,
+            (user_id, telegram_id, version),
+        )
+        if not cur.fetchone():
+            return False
+        cur.execute(
+            """
+            UPDATE telegram_drafts SET status = 'cancelled', expense = NULL
+            WHERE user_id = %s AND telegram_id = %s AND bot_id = %s AND status = 'pending'
+            """,
+            (user_id, telegram_id, bot_id),
+        )
+        cur.execute(
+            "DELETE FROM telegram_link_challenges WHERE bot_id = %s AND telegram_id = %s",
+            (bot_id, telegram_id),
+        )
+        return True
+
+
 def find_draft(user_id, telegram_id, bot_id, message_id):
     with transaction() as cur:
         cur.execute(

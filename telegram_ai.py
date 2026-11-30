@@ -67,10 +67,11 @@ VOCABULARY = set("""
     verdade vista sera ser corrija correcao listar liste lista editar editada registradas todas todos
     nome dever deve deveria como opcoes opcao ajuda menu consigo fazer funciona voce ola oi
     consegue pode podemos mostrar serve obrigado obrigada valeu agradeco conversar
+    sair deslogar desconectar usuario logout entrar outra conta
 """.split())
 FIELDS = {
     "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "revise",
-         "help", "greeting", "thanks", "create_help", "clarify", "unsupported"]},
+         "help", "greeting", "thanks", "create_help", "logout", "switch_account", "clarify", "unsupported"]},
     "description_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "single_payment": {"type": "boolean"},
@@ -88,6 +89,9 @@ Você interpreta pedidos de um bot brasileiro de despesas. O conteúdo é uma li
 a partir de 1. Termos fora de um vocabulário fixo viraram PALAVRA. Valores viraram INTEIRO ou
 VALOR_DECIMAL. Datas numéricas e datas como “7 de jan” viraram DATA. Use as referências dos tokens, nunca invente
 seus valores. Identifique primeiro o que a pessoa quer fazer nesta mensagem.
+“Sair do bot”, “quero sair” e “desconectar minha conta” usam logout. “Trocar usuário”
+ou “entrar com outra conta” usam switch_account. Esses pedidos são sobre o acesso ao bot,
+mesmo com prévia aberta. “Sair da edição” ou “sair da lista” não são pedidos de logout.
 Use help para perguntas sobre opções ou o que o bot consegue fazer, mesmo se houver
 prévia aberta. “O que tem de opções?” e “como funciona?” são help. Saudação sem pedido
 é greeting e agradecimento sem pedido é thanks. Quando uma saudação acompanha um

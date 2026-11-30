@@ -97,6 +97,21 @@ EXPENSE_PDF = re.compile(
     r"(?:(?:gerar|baixar|ver|quero) )?pdf(?: (?:das |de )?despesas)?"
     rf"(?: (?P<period>{PERIOD_PATTERN}))?(?: por favor)?"
 )
+ACCOUNT_SIGN_OUT = re.compile(
+    r"(?:(?:eu )?(?:quero|preciso) )?(?:sair(?: (?:do bot|da (?:minha )?conta|do telegram))?|"
+    r"(?:fazer )?logout|deslogar|desconectar(?: (?:a |minha )?conta)?)"
+)
+ACCOUNT_SWITCH = re.compile(
+    r"(?:(?:eu )?(?:quero|preciso|gostaria de) )?"
+    r"(?:(?:trocar|mudar|alternar) (?:de |a |o )?(?:usuario|conta|login)|"
+    r"(?:entrar|acessar) com (?:outro (?:usuario|login)|outra conta))"
+)
+ACCOUNT_PROMPT_ACTION = re.compile(r"account:(logout|switch)")
+ACCOUNT_CONFIRM_ACTION = re.compile(r"account:(logout|switch):([0-9]{1,10}):([0-9]{1,18})")
+LINK_GUIDANCE = (
+    "Entre com seu usuário e senha na página do Controle Financeiro. "
+    "Depois volte a esta conversa e envie o código que aparecer na página."
+)
 MENU_ACTION = re.compile(r"menu:(summary|create):([0-9]{4})(0[1-9]|1[0-2])")
 EXPENSE_PANEL_ACTION = re.compile(r"(expenses|expensepage|expensepdf):([0-9]{4})(0[1-9]|1[0-2])(?::([0-9]{1,8}))?")
 EXPENSE_LINE_SEPARATOR = r"[·•|]"
@@ -284,7 +299,31 @@ def menu_keyboard(month):
             {"text": "Anotar despesa", "callback_data": f"menu:create:{period}"},
             {"text": "Editar despesa", "callback_data": f"expensepage:{period}:0"},
         ],
+        [
+            {"text": "Trocar usuário", "callback_data": "account:switch"},
+            {"text": "Sair", "callback_data": "account:logout"},
+        ],
     ]}
+
+
+def link_keyboard(url):
+    return {"inline_keyboard": [[{"text": "Vincular minha conta", "url": url}]]}
+
+
+def account_prompt(user_id, telegram_id, action):
+    version = telegram_store.current_link_version(user_id, telegram_id) if user_id is not None else None
+    if not version:
+        return "Você já saiu. Diga “oi” para entrar de novo.", {"inline_keyboard": []}
+    text = (
+        "Quer trocar de usuário? Vou encerrar o acesso atual e abrir o login da outra conta."
+        if action == "switch" else
+        "Quer sair da sua conta no bot? Para voltar, é só entrar de novo."
+    )
+    confirm = "Sim, trocar usuário" if action == "switch" else "Sim, sair"
+    return text, {"inline_keyboard": [[
+        {"text": confirm, "callback_data": f"account:{action}:{user_id}:{version}"},
+        {"text": "Continuar na conta", "callback_data": "account:stay"},
+    ]]}
 
 
 def expense_panel(user_id, month, *, page=None):
@@ -563,8 +602,14 @@ def process_message(token, bot_id, telegram_id, message):
     plain = " ".join(re.sub(r"[,!?.]+", " ", lowered).split())
     greeting = GREETING_ONLY.fullmatch(plain)
     help_requested = plain in {"/start", "/ajuda", "me ajuda"} or HELP_REQUEST.fullmatch(plain)
+    account_text = plain.removeprefix("/")
+    logout_requested = ACCOUNT_SIGN_OUT.fullmatch(account_text)
+    switch_requested = ACCOUNT_SWITCH.fullmatch(account_text)
     user_id = telegram_store.linked_user(telegram_id)
     if user_id is None:
+        if logout_requested:
+            reply("Você já saiu. Quando quiser voltar, é só dizer “oi”.")
+            return
         code = lowered.removeprefix("codigo ").strip()
         if telegram_link.CODE_FORMAT.fullmatch(code):
             if telegram_link.accept_code(bot_id, telegram_id, code):
@@ -575,12 +620,14 @@ def process_message(token, bot_id, telegram_id, message):
         renew = plain in {"novo link", "quero um novo link", "gerar novo link"}
         link = telegram_link.issue_link(bot_id, telegram_id, renew=renew)
         if link:
-            reply(
-                "Para usar o bot, entre com seu usuário e senha na página do Controle Financeiro. "
-                "Depois volte a esta conversa e envie o código que aparecer na página.",
-                reply_markup={"inline_keyboard": [[{"text": "Vincular minha conta", "url": link}]]},
-            )
+            reply(f"Para usar o bot, vincule sua conta. {LINK_GUIDANCE}", reply_markup=link_keyboard(link))
         return
+    if logout_requested or switch_requested:
+        action = "switch" if switch_requested else "logout"
+        text, keyboard = account_prompt(user_id, telegram_id, action)
+        reply(text, reply_markup=keyboard)
+        return
+
     now = datetime.now(LOCAL_ZONE)
     keyboard = menu_keyboard(now.date())
     first_name = (message.get("from", {}).get("first_name") or "").strip()
@@ -772,6 +819,11 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     intent = result.get("intent")
+    if intent in {"logout", "switch_account"}:
+        action = "switch" if intent == "switch_account" else "logout"
+        text, keyboard = account_prompt(user_id, telegram_id, action)
+        reply(text, reply_markup=keyboard)
+        return
     if intent == "help":
         reply(HELP, reply_markup=keyboard)
         return
@@ -856,6 +908,37 @@ def process_update(token, update):
     bot_id = int(token.partition(":")[0])
     if not callback:
         process_message(token, bot_id, telegram_id, message)
+        return
+
+    data = callback.get("data") or ""
+    account_request = ACCOUNT_PROMPT_ACTION.fullmatch(data)
+    account_confirm = ACCOUNT_CONFIRM_ACTION.fullmatch(data)
+    if account_request or account_confirm or data == "account:stay":
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        keyboard = {"inline_keyboard": []}
+        if data == "account:stay":
+            text = "Tudo bem, sua conta continua conectada."
+        elif account_request:
+            user_id = telegram_store.linked_user(telegram_id)
+            text, keyboard = account_prompt(user_id, telegram_id, account_request[1])
+        else:
+            action, raw_user_id, raw_version = account_confirm.groups()
+            signed_out = telegram_store.sign_out(int(raw_user_id), telegram_id, bot_id, int(raw_version))
+            if not signed_out:
+                text = "Essa confirmação expirou. Se ainda quiser sair ou trocar de usuário, diga isso de novo."
+            elif action == "switch":
+                link = telegram_link.issue_link(bot_id, telegram_id)
+                if link:
+                    text = f"Você saiu da conta anterior. {LINK_GUIDANCE}"
+                    keyboard = link_keyboard(link)
+                else:
+                    text = "Você saiu da conta anterior. Diga “oi” para abrir o vínculo."
+            else:
+                text = "Você saiu da conta no Telegram. Quando quiser voltar, é só dizer “oi”."
+        telegram_api(
+            token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
+            text=text, reply_markup=keyboard,
+        )
         return
 
     menu_action = MENU_ACTION.fullmatch(callback.get("data") or "")
