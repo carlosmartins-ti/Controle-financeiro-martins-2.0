@@ -23,16 +23,32 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
 HELP = (
-    "Envie uma despesa por vez. Exemplo: “Gastei R$ 45,90 no mercado ontem”.\n"
-    "Para parcelar: “Comprei um celular por R$ 1.200 em 6x, vence 10/12”.\n"
-    "Confira os dados e toque em Confirmar para lançar a despesa em aberto.\n"
-    "Use /resumo para o mês atual ou /resumo anterior para o anterior."
+    "Oi! Pode falar comigo por aqui.\n\n"
+    "Para ver seus números, diga “me dá um resumo” ou “quanto gastei mês passado?”.\n"
+    "Para lançar uma despesa, diga “gastei R$ 45,90 no mercado ontem”.\n"
+    "Se for parcelada: “comprei um celular por R$ 1.200 em 6x, vence 10/12”.\n"
+    "Eu mostro a prévia antes de você decidir se quer confirmar."
+)
+GREETING = r"(?:oi+|ola|opa|e ai|bom dia|boa tarde|boa noite)"
+GREETING_ONLY = re.compile(fr"{GREETING}(?: (?:tudo bem|tudo bom|beleza|como vai))?")
+SUMMARY_REQUEST = re.compile(
+    fr"(?:{GREETING} )?"
+    r"(?:(?:me )?(?:da|de|manda|mande|mostra|mostre|traz|traga|quero(?: ver| saber)?|"
+    r"pode (?:me )?(?:mostrar|dar|mandar|dizer)|diz|diga|passa|passe|faz|faca|ver) )?"
+    r"(?:(?:um|o|as|os|meu|minha|minhas|meus) )?"
+    r"(?:resumo(?: (?:financeiro|dos gastos))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
+    r"contas em aberto|contas a pagar|quanto (?:eu )?(?:gastei|ja paguei|paguei)|"
+    r"quanto (?:me )?(?:sobra|sobrou)|quanto (?:ainda )?falta pagar|"
+    r"o que (?:ainda )?falta pagar|o que tenho (?:para|pra|a) pagar|como estao (?:as|minhas) contas)"
+    r"(?: (?:(?P<previous>anterior|(?:do |no )?mes (?:anterior|passado))|"
+    r"(?:(?:do |no )?mes(?: atual)?|esse mes|este mes|neste mes|desse mes|deste mes)))?"
+    r"(?: por favor)?"
 )
 CLARIFICATIONS = {
     "amount": "Qual foi o valor? Reenvie a descrição e o valor em uma única mensagem.",
     "date": "Qual foi a data? Reenvie a despesa com a data no formato DD/MM/AAAA.",
     "one_expense": "Envie uma despesa por mensagem para conferir cada lançamento.",
-    "period": "Posso resumir o mês atual ou o anterior. Use /resumo ou /resumo anterior.",
+    "period": "Posso resumir o mês atual ou o anterior. Experimente “resumo do mês passado”.",
     "details": "Informe a descrição e o valor. Exemplo: “Gastei R$ 45,90 no mercado ontem”.",
 }
 DRAFT_RESULTS = {
@@ -165,18 +181,29 @@ def process_message(token, bot_id, telegram_id, message):
         reply(f"Seu ID do Telegram é {telegram_id}. Use-o para vincular a conta do app.")
         return
 
+    plain = " ".join(re.sub(r"[,!?.]+", " ", lowered).split())
+    greeting = GREETING_ONLY.fullmatch(plain)
+    help_requested = plain in {"/start", "/ajuda", "ajuda", "me ajuda", "como funciona"}
     user_id = telegram_store.linked_user(telegram_id)
     if user_id is None:
-        if lowered in {"/start", "/ajuda"}:
-            reply("Sua conta ainda precisa ser vinculada. Envie /id para ver seu ID.")
+        if greeting or help_requested:
+            reply(f"Oi! Falta vincular sua conta do Controle Financeiro. Seu ID do Telegram é {telegram_id}.")
         return
-    if lowered in {"/start", "/ajuda"}:
+    if help_requested:
         reply(HELP)
         return
 
     now = datetime.now(LOCAL_ZONE)
-    if lowered in {"/resumo", "/resumo anterior"}:
-        reply(summary(user_id, now.date(), previous=lowered.endswith(" anterior")))
+    if greeting:
+        reply(
+            f"Oi! Aqui está seu resumo do mês.\n\n{summary(user_id, now.date())}"
+            "\n\nSe quiser registrar algo, é só me dizer o que comprou e quanto gastou."
+        )
+        return
+
+    request = SUMMARY_REQUEST.fullmatch(plain.removeprefix("/"))
+    if request:
+        reply(summary(user_id, now.date(), previous=bool(request["previous"])))
         return
     if lowered.startswith("/"):
         reply(HELP)
@@ -197,7 +224,7 @@ def process_message(token, bot_id, telegram_id, message):
 
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
-        reply("A interpretação de despesas precisa da chave do Gemini. O comando /resumo está disponível.")
+        reply("A interpretação de despesas precisa da chave do Gemini. O resumo continua disponível.")
         return
     tokens, masked = telegram_ai.masked_tokens(content)
     model = os.getenv("GEMINI_MODEL", "").strip() or telegram_ai.DEFAULT_MODEL
