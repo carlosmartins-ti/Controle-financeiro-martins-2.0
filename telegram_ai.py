@@ -65,10 +65,12 @@ VOCABULARY = set("""
     adiciona adicionar anota anotar coloque inclua ref data venc preciso gostaria queria consultar
     altera alterar ajusta ajustar categoria descricao descrever era errei muda mudar troca trocar
     verdade vista sera ser corrija correcao listar liste lista editar editada registradas todas todos
-    nome dever deve deveria
+    nome dever deve deveria como opcoes opcao ajuda menu consigo fazer funciona voce ola oi
+    consegue pode podemos mostrar serve obrigado obrigada valeu agradeco conversar
 """.split())
 FIELDS = {
-    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "revise", "clarify", "unsupported"]},
+    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "revise",
+         "help", "greeting", "thanks", "create_help", "clarify", "unsupported"]},
     "description_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "single_payment": {"type": "boolean"},
@@ -85,13 +87,20 @@ INSTRUCTIONS = """
 Você interpreta pedidos de um bot brasileiro de despesas. O conteúdo é uma lista indexada
 a partir de 1. Termos fora de um vocabulário fixo viraram PALAVRA. Valores viraram INTEIRO ou
 VALOR_DECIMAL. Datas numéricas e datas como “7 de jan” viraram DATA. Use as referências dos tokens, nunca invente
-seus valores. Interprete uma despesa, uma edição de prévia ou uma consulta mensal.
+seus valores. Identifique primeiro o que a pessoa quer fazer nesta mensagem.
+Use help para perguntas sobre opções ou o que o bot consegue fazer, mesmo se houver
+prévia aberta. “O que tem de opções?” e “como funciona?” são help. Saudação sem pedido
+é greeting e agradecimento sem pedido é thanks. Quando uma saudação acompanha um
+pedido, classifique o pedido. “Quero anotar uma despesa”, sem valor ou item, é create_help.
+“Ver todas as despesas” usa list_expenses. “Quero editar despesas” usa edit_expenses.
+“Me dá um resumo”, “quanto gastei?” e “como está meu mês?” usam summary.
 Pedidos de excluir, dar baixa ou cadastrar receitas são unsupported.
-“Ver todas as despesas” usa list_expenses. “Quero editar despesas” usa edit_expenses para
-listar os lançamentos que a pessoa pode selecionar. “Me dá um resumo” usa summary.
-O contexto diz se existe prévia aberta. Com prévia aberta, “na verdade foi X”, “muda a
-categoria para X”, “vencimento dia X” e “corrige para 3x” usam revise. Se pedirem a
-correção de um campo, use revise mesmo sem prévia e o app orientará a seleção.
+Com prévia aberta, trate como revise apenas correções: “na verdade foi X”, “muda a
+categoria para X”, “vencimento dia X” ou “corrige para 3x”. Se não houver prévia aberta,
+pedidos gerais para editar algo já salvo usam edit_expenses; instruções específicas de
+correção podem usar revise para o app orientar a seleção. Uma compra nova completa é
+expense, ainda que exista uma prévia aberta. Use clarify apenas quando faltar informação
+para o pedido que a pessoa fez.
 Em revise, devolva SOMENTE os campos efetivamente solicitados, sem sugerir mais mudanças.
 “Nome da despesa, deve ser X” é revise e só altera description_tokens, preenchidos com X.
 category_tokens são os índices do nome completo da categoria mencionada (inclusive

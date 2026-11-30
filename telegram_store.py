@@ -85,11 +85,13 @@ def latest_draft(user_id, telegram_id, bot_id, message_id):
     with transaction() as cur:
         cur.execute(
             """
-            SELECT id, expense
-            FROM telegram_drafts
-            WHERE user_id = %s AND telegram_id = %s AND bot_id = %s AND source_message_id < %s
-              AND status = 'pending' AND created_at + %s > NOW()
-            ORDER BY id DESC LIMIT 1
+            SELECT id, expense FROM (
+                SELECT id, expense, status, created_at
+                FROM telegram_drafts
+                WHERE user_id = %s AND telegram_id = %s AND bot_id = %s AND source_message_id < %s
+                ORDER BY id DESC LIMIT 1
+            ) AS latest
+            WHERE status = 'pending' AND created_at + %s > NOW()
             """,
             (user_id, telegram_id, bot_id, message_id, DRAFT_LIFETIME),
         )

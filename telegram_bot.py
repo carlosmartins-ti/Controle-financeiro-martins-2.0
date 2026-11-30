@@ -27,12 +27,34 @@ router.include_router(telegram_link.router)
 logger = logging.getLogger(__name__)
 LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
 HELP = (
-    "Oi! Pode falar comigo por aqui.\n\n"
-    "Para ver seus números, diga “me dá um resumo” ou “resumo de dezembro”.\n"
-    "Diga “ver despesas” para abrir a lista, baixar o PDF ou escolher um lançamento.\n"
-    "Para lançar uma despesa, diga “gastei R$ 45,90 no mercado ontem”.\n"
-    "Se for parcelada: “comprei um celular por R$ 1.200 em 6x, vence 10/12”.\n"
-    "Eu mostro a prévia antes de você decidir se quer confirmar."
+    "Pode falar comigo do seu jeito. O que você quer fazer hoje?\n\n"
+    "• Consultar o saldo e o que ainda falta pagar.\n"
+    "• Ver despesas de qualquer mês, baixar o PDF ou editar um lançamento.\n"
+    "• Anotar uma compra, à vista ou parcelada.\n\n"
+    "Por exemplo: “Como está meu mês?” ou “Gastei R$ 45,90 no mercado ontem”. "
+    "Antes de salvar, eu te mostro o que entendi para você conferir."
+)
+CREATE_HELP = (
+    "Me diga o que comprou e quanto gastou. Se quiser, inclua a data, o cartão ou o vencimento.\n\n"
+    "À vista: “Gastei R$ 45,90 no mercado ontem”.\n"
+    "Parcelada: “Celular por R$ 1.200 em 6x, vence dia 10”.\n\n"
+    "Eu preparo a prévia para você conferir."
+)
+HELP_REQUEST = re.compile(
+    r"(?:(?:oi|ola) )?(?:(?:me da|me mostra|quero ver|quero saber|me diga) )?"
+    r"(?:ajuda|menu|(?:quais(?: sao)? )?(?:as |minhas )?opcoes|"
+    r"o que (?:voce )?(?:tem(?: de opcoes)?|pode fazer(?: por mim)?|consegue fazer|faz)|"
+    r"o que da pra fazer(?: por aqui)?|como (?:funciona|uso esse bot))"
+    r"(?: por aqui)?(?: por favor)?"
+)
+CREATE_REQUEST = re.compile(
+    r"(?:como (?:eu )?(?:registro|lanco)|(?:(?:quero|preciso) )?(?:registrar|lancar|cadastrar|adicionar))"
+    r" (?:uma |nova )?despesa"
+)
+THANKS = re.compile(r"(?:ok )?(?:obrigad[oa]|valeu|agradecid[oa]|muito obrigad[oa])")
+REVISION_INTENT = re.compile(
+    r"\b(?:corrige|corrigir|ajusta|ajustar|troca|trocar|muda|mudar|altera|alterar|"
+    r"nome|descricao|vencimento|categoria|na verdade|eu errei)\b"
 )
 GREETING = r"(?:oi+|ola|opa|e ai|bom dia|boa tarde|boa noite)"
 GREETING_ONLY = re.compile(fr"{GREETING}(?: (?:tudo bem|tudo bom|beleza|como vai))?")
@@ -61,7 +83,8 @@ SUMMARY_REQUEST = re.compile(
     r"(?P<topic>resumo(?: (?:financeiro|dos gastos))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
     r"contas em aberto|contas a pagar|quanto (?:eu )?(?:gastei|ja paguei|paguei)|"
     r"quanto (?:me )?(?:sobra|sobrou)|quanto (?:ainda )?falta pagar|"
-    r"o que (?:ainda )?falta pagar|o que tenho (?:para|pra|a) pagar|como estao (?:as|minhas) contas)"
+    r"o que (?:ainda )?falta pagar|o que tenho (?:para|pra|a) pagar|como estao (?:as|minhas) contas|"
+    r"como (?:esta|anda|fechou) (?:o|meu|esse|este) mes)"
     rf"(?: (?P<period>{PERIOD_PATTERN}))?"
     r"(?: por favor)?"
 )
@@ -74,6 +97,7 @@ EXPENSE_PDF = re.compile(
     r"(?:(?:gerar|baixar|ver|quero) )?pdf(?: (?:das |de )?despesas)?"
     rf"(?: (?P<period>{PERIOD_PATTERN}))?(?: por favor)?"
 )
+MENU_ACTION = re.compile(r"menu:(summary|create):([0-9]{4})(0[1-9]|1[0-2])")
 EXPENSE_PANEL_ACTION = re.compile(r"(expenses|expensepage|expensepdf):([0-9]{4})(0[1-9]|1[0-2])(?::([0-9]{1,8}))?")
 EXPENSE_LINE_SEPARATOR = r"[·•|]"
 COPIED_EXPENSE = re.compile(
@@ -137,7 +161,7 @@ CLARIFICATIONS = {
     "one_expense": "Envie uma despesa por mensagem para conferir cada lançamento.",
     "period": "Qual mês você quer consultar? Pode dizer “resumo de dezembro” ou “resumo de 12/2026”.",
     "scope": "Consigo consultar o total de um mês inteiro. Quer o resumo de qual mês?",
-    "details": "Informe a descrição e o valor. Exemplo: “Gastei R$ 45,90 no mercado ontem”.",
+    "details": "O que você comprou? Pode mandar a descrição junto com o valor, como “Tênis, R$ 60”.",
 }
 DRAFT_RESULTS = {
     "saved": "Despesa salva. Confira na tela Despesas.",
@@ -247,6 +271,20 @@ def summary(user_id, month):
         f"Em aberto: {brl(total - paid)}\n"
         f"Saldo planejado: {brl(income - total)}"
     )
+
+
+def menu_keyboard(month):
+    period = month.strftime("%Y%m")
+    return {"inline_keyboard": [
+        [
+            {"text": "Meu resumo", "callback_data": f"menu:summary:{period}"},
+            {"text": "Ver despesas", "callback_data": f"expenses:{period}"},
+        ],
+        [
+            {"text": "Anotar despesa", "callback_data": f"menu:create:{period}"},
+            {"text": "Editar despesa", "callback_data": f"expensepage:{period}:0"},
+        ],
+    ]}
 
 
 def expense_panel(user_id, month, *, page=None):
@@ -524,7 +562,7 @@ def process_message(token, bot_id, telegram_id, message):
 
     plain = " ".join(re.sub(r"[,!?.]+", " ", lowered).split())
     greeting = GREETING_ONLY.fullmatch(plain)
-    help_requested = plain in {"/start", "/ajuda", "ajuda", "me ajuda", "como funciona"}
+    help_requested = plain in {"/start", "/ajuda", "me ajuda"} or HELP_REQUEST.fullmatch(plain)
     user_id = telegram_store.linked_user(telegram_id)
     if user_id is None:
         code = lowered.removeprefix("codigo ").strip()
@@ -543,17 +581,23 @@ def process_message(token, bot_id, telegram_id, message):
                 reply_markup={"inline_keyboard": [[{"text": "Vincular minha conta", "url": link}]]},
             )
         return
-    if help_requested:
-        reply(HELP)
-        return
-
-    if greeting:
-        first_name = (message.get("from", {}).get("first_name") or "").strip()
-        salutation = f"Olá, {first_name}!" if first_name else "Olá!"
-        reply(f"{salutation} Como posso te ajudar hoje?")
-        return
-
     now = datetime.now(LOCAL_ZONE)
+    keyboard = menu_keyboard(now.date())
+    first_name = (message.get("from", {}).get("first_name") or "").strip()
+    salutation = f"Olá, {first_name}!" if first_name else "Olá!"
+    if help_requested:
+        reply(HELP, reply_markup=keyboard)
+        return
+    if greeting:
+        reply(f"{salutation} Como posso te ajudar hoje?", reply_markup=keyboard)
+        return
+    if CREATE_REQUEST.fullmatch(plain):
+        reply(CREATE_HELP)
+        return
+    if THANKS.fullmatch(plain):
+        reply("De nada! Estou por aqui se precisar.")
+        return
+
     pdf_request = EXPENSE_PDF.fullmatch(plain)
     if pdf_request:
         reply_period(now.date(), pdf_request["period"], intent="expense_pdf")
@@ -568,7 +612,7 @@ def process_message(token, bot_id, telegram_id, message):
         reply_period(now.date(), request["period"], intent=intent)
         return
     if lowered.startswith("/"):
-        reply(HELP)
+        reply(HELP, reply_markup=keyboard)
         return
     if len(content) > 300:
         reply("Envie uma despesa por vez em até 300 caracteres.")
@@ -728,6 +772,18 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     intent = result.get("intent")
+    if intent == "help":
+        reply(HELP, reply_markup=keyboard)
+        return
+    if intent == "greeting":
+        reply(f"{salutation} Como posso te ajudar hoje?", reply_markup=keyboard)
+        return
+    if intent == "thanks":
+        reply("De nada! Estou por aqui se precisar.")
+        return
+    if intent == "create_help":
+        reply(CREATE_HELP)
+        return
     if intent in {"summary", "list_expenses", "edit_expenses"}:
         period_text = NON_MONTH_DATES.sub(" ", plain)
         periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
@@ -760,13 +816,17 @@ def process_message(token, bot_id, telegram_id, message):
         return
     if intent == "clarify":
         reason = result.get("missing", "details")
-        if original and reason == "details":
+        if original and reason == "details" and REVISION_INTENT.search(plain):
             reply(EDIT_PROMPT)
         else:
             reply(CLARIFICATIONS.get(str(reason), CLARIFICATIONS["details"]))
         return
     if intent != "expense":
-        reply(EDIT_PROMPT if original else HELP)
+        if original and REVISION_INTENT.search(plain):
+            reply(EDIT_PROMPT)
+        else:
+            reply("Posso te ajudar com seus gastos. Quer consultar, anotar ou editar uma despesa?",
+                  reply_markup=keyboard)
         return
     try:
         expense = telegram_ai.expense_from_result(result, tokens, today)
@@ -796,6 +856,21 @@ def process_update(token, update):
     bot_id = int(token.partition(":")[0])
     if not callback:
         process_message(token, bot_id, telegram_id, message)
+        return
+
+    menu_action = MENU_ACTION.fullmatch(callback.get("data") or "")
+    if menu_action:
+        user_id = telegram_store.linked_user(telegram_id)
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        if user_id is None:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Diga “oi” para vincular sua conta primeiro.")
+            return
+        action, year, month = menu_action.groups()
+        if not 1900 <= int(year) <= 2199:
+            return
+        period = date(int(year), int(month), 1)
+        text = CREATE_HELP if action == "create" else summary(user_id, period)
+        telegram_api(token, "sendMessage", chat_id=telegram_id, text=text)
         return
 
     panel_action = EXPENSE_PANEL_ACTION.fullmatch(callback.get("data") or "")
