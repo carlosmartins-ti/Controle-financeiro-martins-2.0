@@ -25,6 +25,7 @@ LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
 HELP = (
     "Oi! Pode falar comigo por aqui.\n\n"
     "Para ver seus números, diga “me dá um resumo” ou “resumo de dezembro”.\n"
+    "Diga “ver despesas” para listar ou “editar despesas” para escolher um lançamento.\n"
     "Para lançar uma despesa, diga “gastei R$ 45,90 no mercado ontem”.\n"
     "Se for parcelada: “comprei um celular por R$ 1.200 em 6x, vence 10/12”.\n"
     "Eu mostro a prévia antes de você decidir se quer confirmar."
@@ -41,22 +42,31 @@ MONTH_MENTION = re.compile(
     rf"{MONTH_REFERENCE.pattern})(?![\w/]| */)"
 )
 AI_RELATIVE_PERIODS = {"current": None, "previous": "mes anterior", "next": "proximo mes"}
+PERIOD_PATTERN = (
+    r"anterior|(?:do |no )?mes(?: atual| anterior| passado| seguinte| que vem)?|"
+    r"(?:do |no )?proximo mes|esse mes|este mes|neste mes|desse mes|deste mes|"
+    rf"(?:(?:de|em|para|do mes de|no mes de|para o mes de) )?{MONTH_REFERENCE.pattern}"
+)
 SUMMARY_REQUEST = re.compile(
     fr"(?:{GREETING} )?(?:por favor )?"
     r"(?:(?:eu )?(?:preciso|quero|queria|gostaria)(?: de)? )?"
     r"(?:(?:me )?(?:da|de|manda|mande|mostra|mostre|traz|traga|"
     r"pode (?:me )?(?:mostrar|dar|mandar|dizer)|diz|diga|passa|passe|faz|faca|"
-    r"ver|saber|consultar|conferir|ter|receber) )?"
-    r"(?:(?:um|o|as|os|meu|minha|minhas|meus) )?"
-    r"(?:resumo(?: (?:financeiro|dos gastos))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
+    r"ver|saber|consultar|conferir|ter|receber|listar|lista|liste) )?"
+    r"(?:(?:todas as|todos os|um|o|as|os|meu|minha|minhas|meus) )?"
+    r"(?P<topic>resumo(?: (?:financeiro|dos gastos))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
     r"contas em aberto|contas a pagar|quanto (?:eu )?(?:gastei|ja paguei|paguei)|"
     r"quanto (?:me )?(?:sobra|sobrou)|quanto (?:ainda )?falta pagar|"
     r"o que (?:ainda )?falta pagar|o que tenho (?:para|pra|a) pagar|como estao (?:as|minhas) contas)"
-    r"(?: (?P<period>anterior|(?:do |no )?mes(?: atual| anterior| passado| seguinte| que vem)?|"
-    r"(?:do |no )?proximo mes|esse mes|este mes|neste mes|desse mes|deste mes|"
-    rf"(?:(?:de|em|para|do mes de|no mes de|para o mes de) )?{MONTH_REFERENCE.pattern}))?"
+    rf"(?: (?P<period>{PERIOD_PATTERN}))?"
     r"(?: por favor)?"
 )
+EDIT_EXPENSES = re.compile(
+    r"(?:(?:quero|preciso|gostaria de) )?(?:editar|alterar) "
+    r"(?:(?:as|minhas|uma) )?despesas?"
+    rf"(?: (?P<period>{PERIOD_PATTERN}))?"
+)
+CATEGORY_LABEL = re.compile(r"categoria\s*:\s*(.+)", re.IGNORECASE)
 COPY_TIME_SUFFIX = re.compile(
     r"(?P<date>\b[0-9]{1,2}/(?:1[0-2]|0?[1-9])(?:/(?:19|20|21)[0-9]{2})?)"
     r"(?:(?:[01][0-9]|2[0-3]):[0-5][0-9])+$"
@@ -77,7 +87,10 @@ CLARIFICATIONS = {
     "details": "Informe a descrição e o valor. Exemplo: “Gastei R$ 45,90 no mercado ontem”.",
 }
 DRAFT_RESULTS = {
-    "saved": "Despesa registrada em aberto. Confira na tela Despesas.",
+    "saved": "Despesa salva. Confira na tela Despesas.",
+    "updated": "Alterações salvas. Confira na tela Despesas.",
+    "no_edit": "Diga o que você quer corrigir antes de confirmar.",
+    "stale_payment": "A despesa mudou desde que você abriu esta prévia. Abra a lista e selecione a despesa novamente.",
     "cancelled": "Lançamento cancelado.",
     "already_saved": "Essa despesa já foi registrada.",
     "already_cancelled": "Esse lançamento já foi cancelado.",
@@ -179,6 +192,34 @@ def summary(user_id, month):
     )
 
 
+def expense_pages(user_id, month, *, edit=False):
+    rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
+    heading = f"Despesas de {month:%m/%Y}"
+    if edit:
+        heading += "\nEscolha o lançamento que você quer editar."
+    if not rows:
+        yield f"Nenhuma despesa em {month:%m/%Y}.", None
+        return
+
+    for start in range(0, len(rows), 10):
+        lines, buttons = [], []
+        for row in rows[start:start + 10]:
+            description = " ".join(row["description"].split())[:160]
+            category = " ".join((row["category"] or "Sem categoria").split())[:55]
+            status = "Pago" if row["paid"] else "Em aberto"
+            lines.append(
+                f"{row['due_date']:%d/%m} · {description} · {brl(row['amount'])}\n"
+                f"{category} · {status}"
+            )
+            if edit:
+                buttons.append([{
+                    "text": f"Editar {description[:38]} · {brl(row['amount'])}",
+                    "callback_data": f"edit:{row['id']}",
+                }])
+        title = heading if not start else f"{heading} (continuação)"
+        yield title + "\n\n" + "\n\n".join(lines), {"inline_keyboard": buttons} if edit else None
+
+
 def category_words(value):
     return " ".join(re.findall(r"[a-z0-9]+", telegram_ai.normalize(value)))
 
@@ -215,6 +256,16 @@ def card_category(categories, message, *, exact=False):
     return None
 
 
+def category_for_change(user_id, name):
+    categories = repos.list_categories(user_id)
+    words = category_words(name)
+    return (
+        card_category(categories, words, exact=True)
+        or next((row for row in categories if category_words(row["name"]) == words), None)
+        or card_category(categories, f"cartao {words}", exact=True)
+    )
+
+
 def match_category(user_id, expense, message):
     user_categories = repos.list_categories(user_id)
     categories = {category_words(row["name"]): row for row in user_categories}
@@ -243,7 +294,7 @@ def send_draft(token, chat_id, draft):
     amounts = repos.payment_installment_amounts(
         Decimal(expense["amount"]), count, count > 1, expense["parcel_type"], preserve_total=True,
     )
-    purchase = date.fromisoformat(expense["purchase_date"])
+    purchase = date.fromisoformat(expense["purchase_date"]) if expense["purchase_date"] else None
     due = date.fromisoformat(expense["due_date"])
     value = brl(sum(amounts))
     if count > 1:
@@ -252,32 +303,41 @@ def send_draft(token, chat_id, draft):
         if smallest != largest:
             detail = f"{count} parcelas de {brl(smallest)} a {brl(largest)}"
         value = f"{value} ({detail})"
+    editing = expense.get("payment_id")
+    title = "Editar despesa" if editing else "Confirmar despesa?"
+    if editing and expense.get("payment_installments", 1) > 1:
+        title += " · apenas a parcela selecionada"
+    buttons = [{"text": "Cancelar", "callback_data": f"cancel:{draft['id']}"}]
+    if not editing or expense.get("edit_changed"):
+        buttons.insert(0, {"text": "Confirmar", "callback_data": f"save:{draft['id']}"})
     telegram_api(
         token, "sendMessage", chat_id=chat_id,
         text=(
-            f"Confirmar despesa?\n\n{expense['description']}\n"
-            f"Valor total: {value}\nCategoria: {expense['category']}\n"
-            f"Compra: {purchase:%d/%m/%Y}\n"
+            f"{title}\n\n{expense['description']}\n"
+            f"Valor: {value}\nCategoria: {expense['category']}\n"
+            f"Compra: {purchase.strftime('%d/%m/%Y') if purchase else 'Sem data'}\n"
             f"{'Primeiro vencimento' if count > 1 else 'Vencimento'}: {due:%d/%m/%Y}"
+            "\n\nSe quiser corrigir algo, me diga o que mudar."
         ),
-        reply_markup={"inline_keyboard": [[
-            {"text": "Confirmar", "callback_data": f"save:{draft['id']}"},
-            {"text": "Cancelar", "callback_data": f"cancel:{draft['id']}"},
-        ]]},
+        reply_markup={"inline_keyboard": [buttons]},
     )
 
 
 def process_message(token, bot_id, telegram_id, message):
-    def reply(text):
-        telegram_api(token, "sendMessage", chat_id=telegram_id, text=text)
+    def reply(text, **options):
+        telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, **options)
 
-    def reply_summary(today, period=None):
+    def reply_period(today, period=None, *, intent="summary"):
         try:
             month = summary_month(today, period)
         except ValueError as error:
             reply(str(error))
             return
-        reply(summary(user_id, month))
+        if intent == "summary":
+            reply(summary(user_id, month))
+            return
+        for page, keyboard in expense_pages(user_id, month, edit=intent == "edit_expenses"):
+            reply(page, **({"reply_markup": keyboard} if keyboard else {}))
 
     content = message.get("text")
     if not isinstance(content, str) or not content.strip():
@@ -307,9 +367,14 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     now = datetime.now(LOCAL_ZONE)
+    edit_request = EDIT_EXPENSES.fullmatch(plain)
+    if edit_request:
+        reply_period(now.date(), edit_request["period"], intent="edit_expenses")
+        return
     request = SUMMARY_REQUEST.fullmatch(plain.removeprefix("/"))
     if request:
-        reply_summary(now.date(), request["period"])
+        intent = "list_expenses" if request["topic"] in {"despesas", "gastos"} else "summary"
+        reply_period(now.date(), request["period"], intent=intent)
         return
     if lowered.startswith("/"):
         reply(HELP)
@@ -328,19 +393,40 @@ def process_message(token, bot_id, telegram_id, message):
         send_draft(token, telegram_id, draft)
         return
 
-    correction = CARD_CORRECTION.fullmatch(plain)
-    if correction:
-        category = card_category(repos.list_categories(user_id), correction["card"], exact=True)
+    def apply_revision(original, updated, category=None):
+        if original is None:
+            reply("Para corrigir um lançamento já salvo, diga “editar despesas” e escolha na lista.")
+            return
+        before = original["expense"]
         if category:
-            status, draft = telegram_store.change_draft_category(
-                user_id, telegram_id, bot_id, message_id, category,
-            )
-            if status == "updated":
-                send_draft(token, telegram_id, draft)
-            elif status == "multiple":
-                reply("Há mais de uma prévia em aberto. Cancele a que não quer alterar e me diga a categoria de novo.")
+            updated.update(category_id=category["id"], category=category["name"])
+        if before == updated:
+            reply("A prévia já está com esses dados. O que mais você quer corrigir?")
+            return
+        if updated.get("payment_id"):
+            updated["edit_changed"] = True
+        replacement = telegram_store.replace_draft(
+            user_id, telegram_id, bot_id, message_id, original["id"], updated,
+        )
+        if replacement is None:
+            reply("Essa prévia foi alterada ou expirou. Abra uma nova prévia e tente de novo.")
+            return
+        send_draft(token, telegram_id, replacement)
+
+    correction = CATEGORY_LABEL.fullmatch(content) or CARD_CORRECTION.fullmatch(plain)
+    if correction:
+        category = category_for_change(user_id, correction[1])
+        if category:
+            original = telegram_store.latest_draft(user_id, telegram_id, bot_id, message_id)
+            if original:
+                apply_revision(original, dict(original["expense"]), category)
             else:
-                reply(f"Para lançar no {category['name']}, me diga o que você comprou e quanto foi.")
+                reply(f"Quer corrigir uma despesa salva? Diga “editar despesas”. "
+                      f"Para lançar no {category['name']}, me diga a compra e o valor.")
+            return
+        other_field = r"\b(?:valor|vencimento|descricao|compra|parcelas?)\b"
+        if CATEGORY_LABEL.fullmatch(content) and not re.search(other_field, plain):
+            reply("Não encontrei essa categoria na sua conta. Qual é o nome dela no app?")
             return
 
     def preview_expense(expense):
@@ -364,8 +450,9 @@ def process_message(token, bot_id, telegram_id, message):
         return
     tokens, masked = telegram_ai.masked_tokens(content)
     model = os.getenv("GEMINI_MODEL", "").strip() or telegram_ai.DEFAULT_MODEL
+    original = telegram_store.latest_draft(user_id, telegram_id, bot_id, message_id)
     try:
-        result = telegram_ai.ask_gemini(masked, key, model)
+        result = telegram_ai.ask_gemini(masked, key, model, has_draft=original is not None)
     except telegram_ai.GeminiUnavailable as error:
         logger.warning("Gemini indisponível%s", " por limite de requisições" if error.quota else "")
         reply(
@@ -375,17 +462,36 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     intent = result.get("intent")
-    if intent == "summary":
-        # O Gemini identifica o pedido, e o mês real é lido da mensagem local.
+    if intent in {"summary", "list_expenses", "edit_expenses"}:
         periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(plain)))
         if len(periods) == 1:
-            reply_summary(today, periods[0])
+            reply_period(today, periods[0], intent=intent)
             return
         if not periods and result.get("period") in AI_RELATIVE_PERIODS:
-            reply_summary(today, AI_RELATIVE_PERIODS[result["period"]])
+            reply_period(today, AI_RELATIVE_PERIODS[result["period"]], intent=intent)
             return
-    if intent in {"clarify", "summary"}:
-        reason = result.get("missing", "period" if intent == "summary" else "details")
+        reply(CLARIFICATIONS["period"])
+        return
+    if intent == "revise":
+        if original is None:
+            reply("Para corrigir um lançamento já salvo, diga “editar despesas” e escolha na lista.")
+            return
+        try:
+            updated = telegram_ai.revise_expense(original["expense"], result, tokens, today)
+            category = None
+            if "category_tokens" in result or "category" in result:
+                name = (telegram_ai.text_at(tokens, result["category_tokens"])
+                        if "category_tokens" in result else result["category"])
+                category = category_for_change(user_id, name)
+                if category is None:
+                    raise ValueError("Não encontrei essa categoria na sua conta. Qual é o nome dela no app?")
+        except (ValueError, TypeError, OverflowError) as error:
+            reply(str(error))
+            return
+        apply_revision(original, updated, category)
+        return
+    if intent == "clarify":
+        reason = result.get("missing", "details")
         reply(CLARIFICATIONS.get(str(reason), CLARIFICATIONS["details"]))
         return
     if intent != "expense":
@@ -421,15 +527,28 @@ def process_update(token, update):
         process_message(token, bot_id, telegram_id, message)
         return
 
-    match = re.fullmatch(r"(save|cancel):([0-9]{1,10})", callback.get("data") or "")
+    match = re.fullmatch(r"(save|cancel|edit):([0-9]{1,10})", callback.get("data") or "")
     user_id = telegram_store.linked_user(telegram_id)
     if not match or user_id is None:
         telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
         return
 
-    action, raw_draft_id = match.groups()
+    action, raw_id = match.groups()
+    if action == "edit":
+        update_id = update.get("update_id")
+        if type(update_id) is not int or update_id <= 0:
+            return
+        draft = telegram_store.open_payment_for_edit(
+            user_id, telegram_id, bot_id, update_id, int(raw_id),
+        )
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        if draft:
+            send_draft(token, telegram_id, draft)
+        else:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa despesa não foi encontrada.")
+        return
     result = telegram_store.resolve_draft(
-        user_id, telegram_id, bot_id, int(raw_draft_id), confirm=action == "save",
+        user_id, telegram_id, bot_id, int(raw_id), confirm=action == "save",
     )
     telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
     if result == "already_saved":

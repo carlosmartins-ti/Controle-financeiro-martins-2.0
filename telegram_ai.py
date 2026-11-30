@@ -63,10 +63,14 @@ VOCABULARY = set("""
     nossa equivalente cadastre despesa despesas foram ficar ficou deve devidamente almoco
     jantar roupa roupas reservado reserva orcamento desconto material presente liquidado somar
     adiciona adicionar anota anotar coloque inclua ref data venc preciso gostaria queria consultar
+    altera alterar ajusta ajustar categoria descricao descrever era errei muda mudar troca trocar
+    verdade vista sera ser corrija correcao listar liste lista editar editada registradas todas todos
 """.split())
 FIELDS = {
-    "intent": {"type": "string", "enum": ["expense", "summary", "clarify", "unsupported"]},
+    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "revise", "clarify", "unsupported"]},
     "description_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+    "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+    "single_payment": {"type": "boolean"},
     "amount_token": {"type": "integer"},
     "installments_token": {"type": "integer"},
     "parcel_type": {"type": "string", "enum": ["total", "unit"]},
@@ -80,8 +84,18 @@ INSTRUCTIONS = """
 Você interpreta pedidos de um bot brasileiro de despesas. O conteúdo é uma lista indexada
 a partir de 1. Termos fora de um vocabulário fixo viraram PALAVRA. Valores viraram INTEIRO ou
 VALOR_DECIMAL. Datas numéricas e datas como “7 de jan” viraram DATA. Use as referências dos tokens, nunca invente
-seus valores. Só ofereça cadastrar UMA despesa explícita ou consultar o total de um mês.
-Pedidos de editar, excluir, dar baixa em um lançamento existente ou receitas são unsupported.
+seus valores. Interprete uma despesa, uma edição de prévia ou uma consulta mensal.
+Pedidos de excluir, dar baixa ou cadastrar receitas são unsupported.
+“Ver todas as despesas” usa list_expenses. “Quero editar despesas” usa edit_expenses para
+listar os lançamentos que a pessoa pode selecionar. “Me dá um resumo” usa summary.
+O contexto diz se existe prévia aberta. Com prévia aberta, “na verdade foi X”, “muda a
+categoria para X”, “vencimento dia X” e “corrige para 3x” usam revise. Se pedirem a
+correção de um campo, use revise mesmo sem prévia e o app orientará a seleção.
+Em revise, devolva SOMENTE os campos efetivamente solicitados, sem sugerir mais mudanças.
+category_tokens são os índices do nome completo da categoria mencionada (inclusive
+PALAVRA para nomes de bancos ou categorias próprias); não devolva dados da prévia.
+Para mudar para à vista, use single_payment true. Uma anotação de compra completa
+sem sinais de correção continua sendo expense, mesmo quando já existe uma prévia.
 Use clarify com missing one_expense somente se houver mais de uma compra, não por haver
 data da compra, vencimento ou número de parcelas. Uma única compra pode conter os três.
 Numa anotação como “INTEIRO reais PALAVRA cartao PALAVRA venc DATA data compra DATA”,
@@ -98,7 +112,7 @@ Em "X em N vezes", parcel_type é total. Separe compra de vencimento; a data lig
 tomorrow ou o índice em texto de um token DATA ou do dia inteiro em "dia N" ou "vence N".
 Omita a data que não foi mencionada. Para data explícita que não puder interpretar, retorne
 clarify com missing date.
-Para consultas de resumo ou saldo, use period current, previous, next ou explicit. Se o
+Para summary, list_expenses e edit_expenses, use period current, previous, next ou explicit. Se o
 usuário indicar um mês pelo nome ou por DATA, use explicit: o mês e o ano são lidos localmente.
 “Preciso ver o resumo de dezembro” é summary com period explicit. Para dias, semanas,
 intervalos ou filtros por categoria, use clarify com missing scope. Não invente campos.
@@ -135,12 +149,14 @@ def masked_tokens(message):
     return original, masked
 
 
-def ask_gemini(masked, key, model):
+def ask_gemini(masked, key, model, *, has_draft=False):
     if not re.fullmatch(r"gemini-[a-z0-9.-]+", model):
         raise GeminiUnavailable()
     payload = {
         "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
-        "contents": [{"parts": [{"text": json.dumps(dict(enumerate(masked, 1)))}]}],
+        "contents": [{"parts": [{"text": json.dumps({
+            "previa_aberta": has_draft, "mensagem": dict(enumerate(masked, 1)),
+        })}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
             "responseJsonSchema": {"type": "object", "properties": FIELDS, "required": ["intent"]},
@@ -300,3 +316,47 @@ def expense_from_result(result, tokens, today):
         "installments": installments, "parcel_type": parcel_type,
         "purchase_date": purchase.isoformat(), "due_date": due.isoformat(),
     }
+
+
+
+def text_at(tokens, indexes):
+    if not isinstance(indexes, list) or not 1 <= len(indexes) <= 20:
+        raise ValueError("Qual texto você quer usar?")
+    value = " ".join(token_at(tokens, index) for index in indexes).strip()
+    if not value or len(value) > 180:
+        raise ValueError("Use um texto de até 180 caracteres.")
+    return value
+
+
+def revise_expense(expense, result, tokens, today):
+    updated = dict(expense)
+    if "description_tokens" in result:
+        updated["description"] = text_at(tokens, result["description_tokens"])
+    for field in ("purchase_date", "due_date"):
+        if field in result:
+            value = extract_date(result[field], tokens, today, future=field == "due_date")
+            if not 1900 <= value.year <= 2199:
+                raise ValueError("Qual é a data completa, com o ano?")
+            updated[field] = value.isoformat()
+
+    if result.get("single_payment") or "installments_token" in result:
+        if expense.get("payment_id"):
+            raise ValueError("Para alterar o número de parcelas de uma compra já cadastrada, use a tela Despesas.")
+        updated["installments"] = (
+            1 if result.get("single_payment") else int(token_at(tokens, result["installments_token"]))
+        )
+    if "amount_token" in result:
+        updated["amount"] = str(money_at(tokens, result["amount_token"]))
+        updated["parcel_type"] = result.get("parcel_type", expense["parcel_type"])
+    elif updated["installments"] != expense["installments"] and expense["parcel_type"] == "unit":
+        updated["amount"] = str(Decimal(expense["amount"]) * expense["installments"])
+        updated["parcel_type"] = "total"
+
+    amount = Decimal(updated["amount"])
+    if not 1 <= updated["installments"] <= 120 or updated["parcel_type"] not in {"total", "unit"}:
+        raise ValueError("Use uma quantidade de parcelas entre 1 e 120.")
+    if amount > Decimal("99999999.99"):
+        raise ValueError("O valor ultrapassa o limite do app.")
+    if updated["parcel_type"] == "total" and amount < Decimal("0.01") * updated["installments"]:
+        raise ValueError("O valor total é insuficiente para essa quantidade de parcelas.")
+    return updated

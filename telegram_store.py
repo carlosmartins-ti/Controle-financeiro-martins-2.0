@@ -68,8 +68,53 @@ def save_draft(user_id, telegram_id, bot_id, message_id, expense):
     return find_draft(user_id, telegram_id, bot_id, message_id)
 
 
-def change_draft_category(user_id, telegram_id, bot_id, message_id, category):
-    """Substitui uma única prévia pendente, invalidando os botões da anterior."""
+def latest_draft(user_id, telegram_id, bot_id, message_id):
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT id, expense
+            FROM telegram_drafts
+            WHERE user_id = %s AND telegram_id = %s AND bot_id = %s AND source_message_id < %s
+              AND status = 'pending' AND created_at + %s > NOW()
+            ORDER BY id DESC LIMIT 1
+            """,
+            (user_id, telegram_id, bot_id, message_id, DRAFT_LIFETIME),
+        )
+        return cur.fetchone()
+
+
+def open_payment_for_edit(user_id, telegram_id, bot_id, update_id, payment_id):
+    # IDs negativos distinguem callbacks das mensagens da conversa.
+    message_id = -update_id
+    draft = find_draft(user_id, telegram_id, bot_id, message_id)
+    if draft:
+        return draft
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT p.id, p.description, p.amount, p.purchase_date, p.due_date, p.category_id,
+                   p.installments, c.name AS category, md5(to_jsonb(p)::text) AS version
+            FROM payments p LEFT JOIN categories c ON c.id = p.category_id AND c.user_id = p.user_id
+            WHERE p.id = %s AND p.user_id = %s
+            """,
+            (payment_id, user_id),
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    expense = {
+        "payment_id": row["id"], "payment_version": row["version"],
+        "description": row["description"], "amount": str(row["amount"]),
+        "category_id": row["category_id"], "category": row["category"] or "Sem categoria",
+        "purchase_date": row["purchase_date"].isoformat() if row["purchase_date"] else None,
+        "due_date": row["due_date"].isoformat(), "installments": 1, "parcel_type": "total",
+        "payment_installments": row["installments"], "edit_changed": False,
+    }
+    return save_draft(user_id, telegram_id, bot_id, message_id, expense)
+
+
+def replace_draft(user_id, telegram_id, bot_id, message_id, original_id, expense):
+    """Cria uma nova prévia e invalida a anterior na mesma transação."""
     with transaction() as cur:
         cur.execute(
             """
@@ -80,7 +125,7 @@ def change_draft_category(user_id, telegram_id, bot_id, message_id, category):
             (user_id, telegram_id),
         )
         if cur.fetchone() is None:
-            return "missing", None
+            return None
         cur.execute(
             """
             SELECT id, status, expense, created_at
@@ -91,26 +136,19 @@ def change_draft_category(user_id, telegram_id, bot_id, message_id, category):
         )
         previous_result = cur.fetchone()
         if previous_result:
-            return "updated", previous_result
+            return previous_result
 
         cur.execute(
             """
-            SELECT id, expense
-            FROM telegram_drafts
-            WHERE user_id = %s AND telegram_id = %s AND bot_id = %s AND source_message_id < %s
+            SELECT id FROM telegram_drafts
+            WHERE id = %s AND user_id = %s AND telegram_id = %s AND bot_id = %s
               AND status = 'pending' AND created_at + %s > NOW()
-            ORDER BY source_message_id DESC
-            LIMIT 2
             FOR UPDATE
             """,
-            (user_id, telegram_id, bot_id, message_id, DRAFT_LIFETIME),
+            (original_id, user_id, telegram_id, bot_id, DRAFT_LIFETIME),
         )
-        pending = cur.fetchall()
-        if len(pending) != 1:
-            return ("multiple" if pending else "missing"), None
-
-        original = pending[0]
-        expense = {**original["expense"], "category_id": category["id"], "category": category["name"]}
+        if cur.fetchone() is None:
+            return None
         cur.execute(
             """
             INSERT INTO telegram_drafts (user_id, telegram_id, bot_id, source_message_id, expense)
@@ -122,12 +160,12 @@ def change_draft_category(user_id, telegram_id, bot_id, message_id, category):
         )
         draft = cur.fetchone()
         if draft is None:
-            return "missing", None
+            return None
         cur.execute(
             "UPDATE telegram_drafts SET status = 'cancelled', expense = NULL WHERE id = %s",
-            (original["id"],),
+            (original_id,),
         )
-        return "updated", draft
+        return draft
 
 
 def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
@@ -171,16 +209,37 @@ def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
                 if cur.fetchone() is None:
                     return "missing_category"
 
-            installments = expense["installments"]
-            insert_payment_installments(
-                cur, user_id, expense["description"], Decimal(expense["amount"]),
-                expense["purchase_date"], expense["due_date"], category_id, installments > 1,
-                installments, expense["parcel_type"], -draft_id, preserve_total=True,
-            )
+            if expense.get("payment_id"):
+                if not expense.get("edit_changed"):
+                    return "no_edit"
+                cur.execute(
+                    """
+                    UPDATE payments AS p
+                    SET description = %s, amount = %s, purchase_date = %s, due_date = %s,
+                        category_id = %s, month = EXTRACT(MONTH FROM %s::date)::integer,
+                        year = EXTRACT(YEAR FROM %s::date)::integer
+                    WHERE id = %s AND user_id = %s AND md5(to_jsonb(p)::text) = %s
+                    RETURNING id
+                    """,
+                    (
+                        expense["description"], Decimal(expense["amount"]), expense["purchase_date"],
+                        expense["due_date"], category_id, expense["due_date"], expense["due_date"],
+                        expense["payment_id"], user_id, expense["payment_version"],
+                    ),
+                )
+                if cur.fetchone() is None:
+                    return "stale_payment"
+            else:
+                installments = expense["installments"]
+                insert_payment_installments(
+                    cur, user_id, expense["description"], Decimal(expense["amount"]),
+                    expense["purchase_date"], expense["due_date"], category_id, installments > 1,
+                    installments, expense["parcel_type"], -draft_id, preserve_total=True,
+                )
             status = "saved"
 
         cur.execute(
             "UPDATE telegram_drafts SET status = %s, expense = NULL WHERE id = %s",
             (status, draft_id),
         )
-        return status
+        return "updated" if status == "saved" and expense.get("payment_id") else status
