@@ -105,6 +105,19 @@ SIMPLE_DUE_CHANGE = re.compile(
     rf"(?:dia\s+)?(?P<due>{telegram_ai.DATE_PATTERN}|[0-9]{{1,2}})[.!]?",
     re.IGNORECASE,
 )
+SIMPLE_NAME_CHANGE = re.compile(
+    rf"{SIMPLE_CHANGE_PREFIX}(?:o\s+|a\s+)?"
+    r"(?:nome(?:\s+(?:da despesa|do lan[cç]amento|da compra))?|descri[cç][aã]o)"
+    r"(?:\s*[:,=]\s*|\s+)"
+    r"(?:(?:deve(?:r)? ser|deveria ser|tem que ser|fica(?: como)?|(?:mudar|alterar|trocar) para|é|e|para|pra)\s+)?"
+    r"(?P<name>\S.*)",
+    re.IGNORECASE,
+)
+MULTIPLE_EDIT_FIELDS = re.compile(
+    r"(?:\b(?:e|tambem)\s+|[;,]\s*)(?:o\s+|a\s+)?"
+    r"(?:valor|categoria|vence|vencimento|parcelas?|data da compra)\b"
+)
+EDIT_PROMPT = "O que você quer corrigir nessa prévia? Pode dizer “nome para Tênis”, “valor 15” ou “vence dia 10”."
 CATEGORY_PICK = re.compile(r"(?:escolher|trocar|mudar|ver) (?:a )?categorias?|categorias?")
 CATEGORY_LABEL = re.compile(r"(?:categoria|cartegoria)(?:\s*:\s*|\s+)(.+)", re.IGNORECASE)
 COPY_TIME_SUFFIX = re.compile(
@@ -471,7 +484,7 @@ def send_draft(token, chat_id, draft):
             f"Valor: {value}\nCategoria: {expense['category']}\n"
             f"Compra: {purchase.strftime('%d/%m/%Y') if purchase else 'Sem data'}\n"
             f"{'Primeiro vencimento' if count > 1 else 'Vencimento'}: {due:%d/%m/%Y}"
-            + ("\n\nO que você quer mudar? Pode dizer, por exemplo, “valor 15” ou “vence dia 10”."
+            + ("\n\nO que você quer mudar? Pode dizer “nome para Tênis”, “valor 15” ou “vence dia 10”."
                if editing else "\n\nSe quiser corrigir algo, me diga o que mudar.")
         ),
         reply_markup={"inline_keyboard": [
@@ -653,7 +666,13 @@ def process_message(token, bot_id, telegram_id, message):
     today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
     amount_change = SIMPLE_AMOUNT_CHANGE.fullmatch(content)
     due_change = SIMPLE_DUE_CHANGE.fullmatch(content)
-    if amount_change or due_change:
+    name_change = SIMPLE_NAME_CHANGE.fullmatch(content)
+    if name_change:
+        label = telegram_ai.normalize(name_change["name"])
+        incomplete = {"da despesa", "do lancamento", "da compra", "deve ser", "dever ser", "para", "pra"}
+        if label in incomplete or MULTIPLE_EDIT_FIELDS.search(label):
+            name_change = None
+    if amount_change or due_change or name_change:
         original = telegram_store.latest_draft(user_id, telegram_id, bot_id, message_id)
         if not original:
             reply("Qual despesa você quer corrigir? Diga “editar despesas” ou cole a linha da lista.")
@@ -665,6 +684,9 @@ def process_message(token, bot_id, telegram_id, message):
                 if amount_change["total"]:
                     result["parcel_type"] = "total"
                 tokens = [amount_change["amount"]]
+            elif name_change:
+                result = {"description_tokens": [1]}
+                tokens = [name_change["name"]]
             else:
                 due = due_change["due"]
                 if due.isdigit():
@@ -738,10 +760,13 @@ def process_message(token, bot_id, telegram_id, message):
         return
     if intent == "clarify":
         reason = result.get("missing", "details")
-        reply(CLARIFICATIONS.get(str(reason), CLARIFICATIONS["details"]))
+        if original and reason == "details":
+            reply(EDIT_PROMPT)
+        else:
+            reply(CLARIFICATIONS.get(str(reason), CLARIFICATIONS["details"]))
         return
     if intent != "expense":
-        reply(HELP)
+        reply(EDIT_PROMPT if original else HELP)
         return
     try:
         expense = telegram_ai.expense_from_result(result, tokens, today)

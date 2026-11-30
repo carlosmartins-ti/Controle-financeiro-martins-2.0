@@ -65,6 +65,7 @@ VOCABULARY = set("""
     adiciona adicionar anota anotar coloque inclua ref data venc preciso gostaria queria consultar
     altera alterar ajusta ajustar categoria descricao descrever era errei muda mudar troca trocar
     verdade vista sera ser corrija correcao listar liste lista editar editada registradas todas todos
+    nome dever deve deveria
 """.split())
 FIELDS = {
     "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "revise", "clarify", "unsupported"]},
@@ -92,6 +93,7 @@ O contexto diz se existe prévia aberta. Com prévia aberta, “na verdade foi X
 categoria para X”, “vencimento dia X” e “corrige para 3x” usam revise. Se pedirem a
 correção de um campo, use revise mesmo sem prévia e o app orientará a seleção.
 Em revise, devolva SOMENTE os campos efetivamente solicitados, sem sugerir mais mudanças.
+“Nome da despesa, deve ser X” é revise e só altera description_tokens, preenchidos com X.
 category_tokens são os índices do nome completo da categoria mencionada (inclusive
 PALAVRA para nomes de bancos ou categorias próprias); não devolva dados da prévia.
 Para mudar para à vista, use single_payment true. Uma anotação de compra completa
@@ -331,7 +333,19 @@ def text_at(tokens, indexes):
 def revise_expense(expense, result, tokens, today):
     updated = dict(expense)
     if "description_tokens" in result:
-        updated["description"] = text_at(tokens, result["description_tokens"])
+        description = text_at(tokens, result["description_tokens"])
+        count = expense.get("payment_installments", 1)
+        if expense.get("payment_id") and count > 1:
+            index_at_end = rf"\s*\([0-9]+/{count}\)$"
+            original_index = re.search(index_at_end, expense["description"])
+            if original_index:
+                name = re.sub(index_at_end, "", description).rstrip()
+                if not name:
+                    raise ValueError("Qual nome você quer dar à despesa?")
+                description = f"{name} {original_index[0].strip()}"
+        if len(description) > 180:
+            raise ValueError("Use um nome de até 180 caracteres, incluindo o número da parcela.")
+        updated["description"] = description
     for field in ("purchase_date", "due_date"):
         if field in result:
             value = extract_date(result[field], tokens, today, future=field == "due_date")
