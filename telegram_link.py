@@ -31,7 +31,7 @@ def code_hash(challenge, code):
     return hmac.digest(key, f"{challenge}:{code}".encode(), "sha256").hex()
 
 
-def issue_link(bot_id, telegram_id):
+def issue_link(bot_id, telegram_id, *, renew=False):
     base = os.getenv("TELEGRAM_APP_URL", DEFAULT_APP_URL).strip().rstrip("/")
     parts = urlsplit(base)
     if parts.scheme != "https" or not parts.hostname or parts.path or parts.query or parts.fragment:
@@ -47,10 +47,11 @@ def issue_link(bot_id, telegram_id):
             SET token_hash = EXCLUDED.token_hash, issued_at = EXCLUDED.issued_at,
                 expires_at = EXCLUDED.expires_at, user_id = NULL, code_hash = NULL,
                 login_attempts = 0, code_attempts = 0
-            WHERE telegram_link_challenges.issued_at <= NOW() - INTERVAL '30 seconds'
+            WHERE telegram_link_challenges.expires_at <= NOW()
+               OR (%s AND telegram_link_challenges.issued_at <= NOW() - INTERVAL '30 seconds')
             RETURNING telegram_id
             """,
-            (bot_id, telegram_id, token_hash(token)),
+            (bot_id, telegram_id, token_hash(token), renew),
         )
         if cur.fetchone() is None:
             return None
@@ -142,7 +143,7 @@ def get_challenge(token, *, reserve_attempt=False):
 @router.get("/telegram/vincular", include_in_schema=False)
 def link_form(request: Request, chave: str = ""):
     if get_challenge(chave) is None:
-        return render(request, error="Peça um link novo na conversa com o bot.")
+        return render(request, error="Volte ao bot e envie “novo link” para tentar novamente.")
     return render(request, token=chave)
 
 
@@ -152,7 +153,7 @@ def verify_account(
 ):
     challenge = get_challenge(chave, reserve_attempt=True)
     if challenge is None:
-        return render(request, error="Peça um link novo na conversa com o bot.")
+        return render(request, error="Volte ao bot e envie “novo link” para tentar novamente.")
     user = None
     if username.strip() and password and len(username) <= 128 and len(password.encode()) <= 72:
         user = authenticate_full(username, password)
@@ -170,5 +171,5 @@ def verify_account(
             (user["id"], code_hash(digest, code), digest),
         )
         if cur.fetchone() is None:
-            return render(request, error="Peça um link novo na conversa com o bot.")
+            return render(request, error="Volte ao bot e envie “novo link” para tentar novamente.")
     return render(request, code=code)

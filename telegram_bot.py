@@ -5,10 +5,12 @@ import json
 import logging
 import os
 import re
+import secrets
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request as WebRequest
@@ -27,7 +29,7 @@ LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
 HELP = (
     "Oi! Pode falar comigo por aqui.\n\n"
     "Para ver seus números, diga “me dá um resumo” ou “resumo de dezembro”.\n"
-    "Diga “ver despesas” para listar ou “editar despesas” para escolher um lançamento.\n"
+    "Diga “ver despesas” para abrir a lista, baixar o PDF ou escolher um lançamento.\n"
     "Para lançar uma despesa, diga “gastei R$ 45,90 no mercado ontem”.\n"
     "Se for parcelada: “comprei um celular por R$ 1.200 em 6x, vence 10/12”.\n"
     "Eu mostro a prévia antes de você decidir se quer confirmar."
@@ -68,6 +70,11 @@ EDIT_EXPENSES = re.compile(
     r"(?:(?:as|minhas|uma) )?despesas?"
     rf"(?: (?P<period>{PERIOD_PATTERN}))?"
 )
+EXPENSE_PDF = re.compile(
+    r"(?:(?:gerar|baixar|ver|quero) )?pdf(?: (?:das |de )?despesas)?"
+    rf"(?: (?P<period>{PERIOD_PATTERN}))?(?: por favor)?"
+)
+EXPENSE_PANEL_ACTION = re.compile(r"(expenses|expensepage|expensepdf):([0-9]{4})(0[1-9]|1[0-2])(?::([0-9]{1,8}))?")
 COPIED_EXPENSE = re.compile(
     r"(?:(?:eu )?(?:quero|preciso) )?(?:editar|alterar) (?:essa |esta |(?:a )?despesa )?"
     r"(?P<due>[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{4})?) *· *(?P<description>[^·\n]+) *· *"
@@ -113,10 +120,14 @@ class TelegramUnavailable(Exception):
 
 
 def telegram_api(token, method, **payload):
+    return telegram_request(token, method, json.dumps(payload).encode(), "application/json")
+
+
+def telegram_request(token, method, body, content_type):
     request = Request(
         f"https://api.telegram.org/bot{token}/{method}",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        data=body,
+        headers={"Content-Type": content_type},
     )
     try:
         with urlopen(request, timeout=5) as response:
@@ -201,32 +212,82 @@ def summary(user_id, month):
     )
 
 
-def expense_pages(user_id, month, *, edit=False):
+def expense_panel(user_id, month, *, page=None):
     rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
     heading = f"Despesas de {month:%m/%Y}"
-    if edit:
-        heading += "\nEscolha o lançamento que você quer editar."
+    period = month.strftime("%Y%m")
+    pdf = {"text": "Baixar PDF", "callback_data": f"expensepdf:{period}"}
     if not rows:
-        yield f"Nenhuma despesa em {month:%m/%Y}.", None
-        return
+        return f"Nenhuma despesa em {month:%m/%Y}.", {"inline_keyboard": []}
+    if page is None:
+        total = sum(row["amount"] for row in rows)
+        paid = sum(row["amount"] for row in rows if row["paid"])
+        count = len(rows)
+        text = (
+            f"{heading} · {count} {'lançamento' if count == 1 else 'lançamentos'}\n\n"
+            f"Total: {brl(total)}\nPago: {brl(paid)}\nEm aberto: {brl(total - paid)}"
+        )
+        select = {"text": "Escolher despesa", "callback_data": f"expensepage:{period}:0"}
+        return text, {"inline_keyboard": [[pdf, select]]}
 
-    for start in range(0, len(rows), 10):
-        lines, buttons = [], []
-        for row in rows[start:start + 10]:
-            description = " ".join(row["description"].split())[:160]
-            category = " ".join((row["category"] or "Sem categoria").split())[:55]
-            status = "Pago" if row["paid"] else "Em aberto"
-            lines.append(
-                f"{row['due_date']:%d/%m/%Y} · {description} · {brl(row['amount'])}\n"
-                f"{category} · {status}"
-            )
-            if edit:
-                buttons.append([{
-                    "text": f"Editar {description[:38]} · {brl(row['amount'])}",
-                    "callback_data": f"edit:{row['id']}",
-                }])
-        title = heading if not start else f"{heading} (continuação)"
-        yield title + "\n\n" + "\n\n".join(lines), {"inline_keyboard": buttons} if edit else None
+    page_size = 7
+    last_page = (len(rows) - 1) // page_size
+    page = min(page, last_page)
+    start = page * page_size
+    keyboard = []
+    lines = []
+    for row in rows[start:start + page_size]:
+        description = " ".join(row["description"].split())
+        status = "Pago" if row["paid"] else "Em aberto"
+        due = row["due_date"]
+        lines.append(f"{due:%d/%m/%Y} · {description[:160]} · {brl(row['amount'])}\n{status}")
+        keyboard.append([{
+            "text": f"{due:%d/%m} · {description[:32]} · {brl(row['amount'])}",
+            "callback_data": f"edit:{row['id']}",
+        }])
+    navigation = []
+    if page > 0:
+        navigation.append({"text": "Anterior", "callback_data": f"expensepage:{period}:{page - 1}"})
+    if page < last_page:
+        navigation.append({"text": "Próxima", "callback_data": f"expensepage:{period}:{page + 1}"})
+    if navigation:
+        keyboard.append(navigation)
+    keyboard.append([{"text": "Voltar", "callback_data": f"expenses:{period}"}, pdf])
+    return (
+        f"{heading} ({page + 1}/{last_page + 1})\nEscolha uma despesa para editar.\n\n"
+        + "\n\n".join(lines),
+        {"inline_keyboard": keyboard},
+    )
+
+
+def send_expenses_pdf(token, chat_id, user_id, month):
+    from export_utils import export_pdf_bytes
+
+    rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
+    if not rows:
+        telegram_api(token, "sendMessage", chat_id=chat_id, text=f"Nenhuma despesa em {month:%m/%Y}.")
+        return
+    records = [
+        {
+            "Descrição": escape(row["description"]),
+            "Categoria": escape(row["category"] or "Sem categoria"),
+            "Valor": brl(row["amount"]),
+            "Compra": row["purchase_date"].strftime("%d/%m/%Y") if row.get("purchase_date") else "",
+            "Vencimento": row["due_date"].strftime("%d/%m/%Y"),
+            "Status": "Pago" if row["paid"] else "Em aberto",
+        }
+        for row in rows
+    ]
+    pdf = export_pdf_bytes(records, f"Despesas - {month:%m/%Y}")
+    boundary = secrets.token_hex(24)
+    filename = f"despesas_{month:%Y-%m}.pdf"
+    prefix = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\n"
+        "Content-Type: application/pdf\r\n\r\n"
+    ).encode()
+    body = prefix + pdf + f"\r\n--{boundary}--\r\n".encode()
+    telegram_request(token, "sendDocument", body, f"multipart/form-data; boundary={boundary}")
 
 
 def find_copied_expense(user_id, request, today):
@@ -384,8 +445,12 @@ def process_message(token, bot_id, telegram_id, message):
         if intent == "summary":
             reply(summary(user_id, month))
             return
-        for page, keyboard in expense_pages(user_id, month, edit=intent == "edit_expenses"):
-            reply(page, **({"reply_markup": keyboard} if keyboard else {}))
+        if intent == "expense_pdf":
+            send_expenses_pdf(token, telegram_id, user_id, month)
+            return
+        page = 0 if intent == "edit_expenses" else None
+        text, keyboard = expense_panel(user_id, month, page=page)
+        reply(text, reply_markup=keyboard)
 
     content = message.get("text")
     if not isinstance(content, str) or not content.strip():
@@ -406,17 +471,16 @@ def process_message(token, bot_id, telegram_id, message):
             if telegram_link.accept_code(bot_id, telegram_id, code):
                 reply("Conta vinculada! Agora você pode pedir um resumo ou enviar uma despesa.")
             else:
-                reply("Código inválido ou vencido. Diga “oi” para gerar um link novo.")
+                reply("Código inválido ou vencido. Confira o código ou envie “novo link” para recomeçar.")
             return
-        link = telegram_link.issue_link(bot_id, telegram_id)
+        renew = plain in {"novo link", "quero um novo link", "gerar novo link"}
+        link = telegram_link.issue_link(bot_id, telegram_id, renew=renew)
         if link:
             reply(
                 "Para usar o bot, entre com seu usuário e senha na página do Controle Financeiro. "
                 "Depois volte a esta conversa e envie o código que aparecer na página.",
                 reply_markup={"inline_keyboard": [[{"text": "Vincular minha conta", "url": link}]]},
             )
-        else:
-            reply("Use o link de vínculo que acabei de enviar. Se precisar de outro, tente em instantes.")
         return
     if help_requested:
         reply(HELP)
@@ -429,6 +493,10 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     now = datetime.now(LOCAL_ZONE)
+    pdf_request = EXPENSE_PDF.fullmatch(plain)
+    if pdf_request:
+        reply_period(now.date(), pdf_request["period"], intent="expense_pdf")
+        return
     edit_request = EDIT_EXPENSES.fullmatch(plain)
     if edit_request:
         reply_period(now.date(), edit_request["period"], intent="edit_expenses")
@@ -615,6 +683,28 @@ def process_update(token, update):
     bot_id = int(token.partition(":")[0])
     if not callback:
         process_message(token, bot_id, telegram_id, message)
+        return
+
+    panel_action = EXPENSE_PANEL_ACTION.fullmatch(callback.get("data") or "")
+    if panel_action:
+        user_id = telegram_store.linked_user(telegram_id)
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        if user_id is None:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Diga “oi” para vincular sua conta primeiro.")
+            return
+        action, year, month, page_text = panel_action.groups()
+        if not 1900 <= int(year) <= 2199:
+            return
+        period = date(int(year), int(month), 1)
+        if action == "expensepdf":
+            send_expenses_pdf(token, telegram_id, user_id, period)
+            return
+        page = int(page_text or "0") if action == "expensepage" else None
+        text, keyboard = expense_panel(user_id, period, page=page)
+        telegram_api(
+            token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
+            text=text, reply_markup=keyboard,
+        )
         return
 
     category_action = re.fullmatch(r"(cats|cat):([0-9]{1,10}):([0-9]{1,10})", callback.get("data") or "")
