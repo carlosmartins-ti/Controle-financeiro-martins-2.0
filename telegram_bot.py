@@ -59,6 +59,7 @@ def telegram_api(token, method, **payload):
         with urlopen(request, timeout=5) as response:
             body = json.load(response)
     except HTTPError as error:
+        logger.warning("Telegram API %s HTTP %s", method, error.code)
         try:
             description = json.load(error).get("description", "")
         except (TypeError, ValueError):
@@ -69,7 +70,8 @@ def telegram_api(token, method, **payload):
         ):
             return None
         raise TelegramUnavailable() from None
-    except (URLError, TimeoutError, ValueError):
+    except (URLError, TimeoutError, ValueError) as error:
+        logger.warning("Telegram API %s falha de conexao: %s", method, type(getattr(error, "reason", error)).__name__)
         raise TelegramUnavailable() from None
     if not isinstance(body, dict) or not body.get("ok"):
         raise TelegramUnavailable()
