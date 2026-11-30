@@ -75,11 +75,35 @@ EXPENSE_PDF = re.compile(
     rf"(?: (?P<period>{PERIOD_PATTERN}))?(?: por favor)?"
 )
 EXPENSE_PANEL_ACTION = re.compile(r"(expenses|expensepage|expensepdf):([0-9]{4})(0[1-9]|1[0-2])(?::([0-9]{1,8}))?")
+EXPENSE_LINE_SEPARATOR = r"[·•|]"
 COPIED_EXPENSE = re.compile(
-    r"(?:(?:eu )?(?:quero|preciso) )?(?:editar|alterar) (?:essa |esta |(?:a )?despesa )?"
-    r"(?P<due>[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{4})?) *· *(?P<description>[^·\n]+) *· *"
-    r"r\$ *(?P<amount>[0-9][0-9.,]*)(?:[ \n].*)?",
+    r"(?:(?:(?:eu\s+)?(?:quero|preciso)\s+)?(?:editar|alterar|corrigir|mudar)\s+)?"
+    r"(?:(?:essa|esta|esse|este)(?:\s+(?:despesa|lancamento|lançamento|aqui))?"
+    r"|(?:a\s+)?despesa)?[ :\t]*"
+    r"(?P<due>[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{4})?)"
+    rf"\s*{EXPENSE_LINE_SEPARATOR}\s*(?P<description>[^·•|\r\n]+)"
+    rf"\s*{EXPENSE_LINE_SEPARATOR}\s*r\$\s*"
+    r"(?P<amount>[0-9]+(?:\.[0-9]{3})*(?:,[0-9]{2})?)"
+    r"(?P<suffix>.*)",
     re.IGNORECASE | re.DOTALL,
+)
+COPIED_STATUS = re.compile(r"\b(?P<status>em aberto|pago|paga)\b(?:[ \t]*[0-9]{1,2}:[0-9]{2})*$")
+COPIED_EXTRA_LINE = re.compile(rf"[0-9]{{1,2}}/[0-9]{{1,2}}(?:/[0-9]{{4}})?\s*{EXPENSE_LINE_SEPARATOR}")
+NON_MONTH_DATES = re.compile(
+    r"\(\s*[0-9]{1,3}\s*/\s*[0-9]{1,3}\s*\)|"
+    r"(?<![0-9/])[0-9]{1,2} */ *[0-9]{1,2} */ *[0-9]{2,4}(?![0-9/])"
+)
+SIMPLE_CHANGE_PREFIX = r"(?:(?:muda|troca|corrige|ajusta)(?:\s+o)?\s+)?"
+SIMPLE_CHANGE_CONNECTOR = r"(?:\s*:\s*|\s+(?:(?:para|pra|é|e|foi)\s+)?)"
+SIMPLE_AMOUNT_CHANGE = re.compile(
+    rf"{SIMPLE_CHANGE_PREFIX}(?:o\s+)?valor(?P<total>\s+total)?{SIMPLE_CHANGE_CONNECTOR}"
+    rf"(?:r\$\s*)?(?P<amount>{telegram_ai.NUMBER_PATTERN})(?:\s+reais?)?[.!]?",
+    re.IGNORECASE,
+)
+SIMPLE_DUE_CHANGE = re.compile(
+    rf"{SIMPLE_CHANGE_PREFIX}(?:o\s+)?(?:vence|vencimento){SIMPLE_CHANGE_CONNECTOR}"
+    rf"(?:dia\s+)?(?P<due>{telegram_ai.DATE_PATTERN}|[0-9]{{1,2}})[.!]?",
+    re.IGNORECASE,
 )
 CATEGORY_PICK = re.compile(r"(?:escolher|trocar|mudar|ver) (?:a )?categorias?|categorias?")
 CATEGORY_LABEL = re.compile(r"(?:categoria|cartegoria)(?:\s*:\s*|\s+)(.+)", re.IGNORECASE)
@@ -293,13 +317,36 @@ def send_expenses_pdf(token, chat_id, user_id, month):
 def find_copied_expense(user_id, request, today):
     due = telegram_ai.extract_date("1", [request["due"]], today)
     amount = telegram_ai.money_at([request["amount"]], 1)
-    description = telegram_ai.normalize(request["description"].strip())
+    description = category_words(request["description"])
+    suffix = telegram_ai.normalize(request["suffix"]).strip()
+    status = COPIED_STATUS.search(suffix)
     rows = repos.get_month_snapshot(user_id, due.month, due.year)["rows"]
-    return [
+    matches = [
         row for row in rows
         if row["due_date"] == due and row["amount"] == amount
-        and telegram_ai.normalize(" ".join(row["description"].split())[:160]) == description
+        and category_words(" ".join(row["description"].split())[:160]) == description
     ]
+    if len(matches) > 1 and status:
+        filtered = [row for row in matches if bool(row["paid"]) == (status["status"] != "em aberto")]
+        if filtered:
+            matches = filtered
+    return due, matches
+
+
+def copied_expense_options(rows, due):
+    buttons = []
+    for row in rows[:7]:
+        category = " ".join((row["category"] or "Sem categoria").split())[:27]
+        state = "Pago" if row["paid"] else "Em aberto"
+        purchase = row.get("purchase_date")
+        purchase_hint = f" · Compra {purchase:%d/%m}" if purchase else ""
+        buttons.append([{
+            "text": f"{category} · {state}{purchase_hint} · #{row['id']}",
+            "callback_data": f"edit:{row['id']}",
+        }])
+    if len(rows) > len(buttons):
+        buttons.append([{"text": "Ver todas do mês", "callback_data": f"expensepage:{due:%Y%m}:0"}])
+    return {"inline_keyboard": buttons}
 
 
 def send_category_picker(token, chat_id, user_id, draft_id, page=0):
@@ -424,7 +471,8 @@ def send_draft(token, chat_id, draft):
             f"Valor: {value}\nCategoria: {expense['category']}\n"
             f"Compra: {purchase.strftime('%d/%m/%Y') if purchase else 'Sem data'}\n"
             f"{'Primeiro vencimento' if count > 1 else 'Vencimento'}: {due:%d/%m/%Y}"
-            "\n\nSe quiser corrigir algo, me diga o que mudar."
+            + ("\n\nO que você quer mudar? Pode dizer, por exemplo, “valor 15” ou “vence dia 10”."
+               if editing else "\n\nSe quiser corrigir algo, me diga o que mudar.")
         ),
         reply_markup={"inline_keyboard": [
             buttons, [{"text": "Escolher categoria", "callback_data": f"cats:{draft['id']}:0"}],
@@ -525,10 +573,14 @@ def process_message(token, bot_id, telegram_id, message):
 
     selection = COPIED_EXPENSE.fullmatch(content)
     if selection:
+        if COPIED_EXTRA_LINE.search(selection["suffix"]):
+            reply("Você colou mais de um lançamento. Cole só a despesa que quer editar ou toque no botão dela.")
+            return
         try:
-            rows = find_copied_expense(user_id, selection, now.date())
+            due, rows = find_copied_expense(user_id, selection, now.date())
         except ValueError:
-            rows = []
+            reply("Não consegui ler a data ou o valor. Cole a linha como aparece na lista de despesas.")
+            return
         if len(rows) == 1:
             edit_draft = telegram_store.open_payment_for_edit(
                 user_id, telegram_id, bot_id, message_id, rows[0]["id"], from_message=True,
@@ -536,7 +588,14 @@ def process_message(token, bot_id, telegram_id, message):
             if edit_draft:
                 send_draft(token, telegram_id, edit_draft)
                 return
-        reply("Não identifiquei uma despesa única com esses dados. Diga “editar despesas” e escolha pelo botão.")
+        if len(rows) > 1:
+            reply("Encontrei mais de uma despesa com esses dados. Qual delas você quer editar?",
+                  reply_markup=copied_expense_options(rows, due))
+            return
+        reply("Não encontrei essa despesa. Ela pode ter mudado. Abra a lista atualizada do mês.",
+              reply_markup={"inline_keyboard": [[{
+                  "text": f"Despesas de {due:%m/%Y}", "callback_data": f"expensepage:{due:%Y%m}:0",
+              }]]})
         return
 
     def pick_latest_category():
@@ -592,6 +651,34 @@ def process_message(token, bot_id, telegram_id, message):
         send_draft(token, telegram_id, draft)
 
     today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
+    amount_change = SIMPLE_AMOUNT_CHANGE.fullmatch(content)
+    due_change = SIMPLE_DUE_CHANGE.fullmatch(content)
+    if amount_change or due_change:
+        original = telegram_store.latest_draft(user_id, telegram_id, bot_id, message_id)
+        if not original:
+            reply("Qual despesa você quer corrigir? Diga “editar despesas” ou cole a linha da lista.")
+            return
+        current = original["expense"]
+        try:
+            if amount_change:
+                result = {"amount_token": 1}
+                if amount_change["total"]:
+                    result["parcel_type"] = "total"
+                tokens = [amount_change["amount"]]
+            else:
+                due = due_change["due"]
+                if due.isdigit():
+                    # Mudar só o dia conserva o mês e o ano que aparecem na prévia.
+                    due = date.fromisoformat(current["due_date"]).replace(day=int(due)).isoformat()
+                result = {"due_date": "1"}
+                tokens = [due]
+            updated = telegram_ai.revise_expense(current, result, tokens, today)
+        except ValueError as error:
+            reply(str(error))
+            return
+        apply_revision(original, updated)
+        return
+
     try:
         expense = telegram_ai.quick_expense(content, today)
     except ValueError as error:
@@ -620,7 +707,8 @@ def process_message(token, bot_id, telegram_id, message):
 
     intent = result.get("intent")
     if intent in {"summary", "list_expenses", "edit_expenses"}:
-        periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(plain)))
+        period_text = NON_MONTH_DATES.sub(" ", plain)
+        periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
         if len(periods) == 1:
             reply_period(today, periods[0], intent=intent)
             return
