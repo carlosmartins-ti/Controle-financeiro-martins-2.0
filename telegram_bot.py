@@ -16,10 +16,12 @@ from starlette.concurrency import run_in_threadpool
 
 import repos
 import telegram_ai
+import telegram_link
 import telegram_store
 
 
 router = APIRouter()
+router.include_router(telegram_link.router)
 logger = logging.getLogger(__name__)
 LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
 HELP = (
@@ -66,7 +68,14 @@ EDIT_EXPENSES = re.compile(
     r"(?:(?:as|minhas|uma) )?despesas?"
     rf"(?: (?P<period>{PERIOD_PATTERN}))?"
 )
-CATEGORY_LABEL = re.compile(r"categoria\s*:\s*(.+)", re.IGNORECASE)
+COPIED_EXPENSE = re.compile(
+    r"(?:(?:eu )?(?:quero|preciso) )?(?:editar|alterar) (?:essa |esta |(?:a )?despesa )?"
+    r"(?P<due>[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{4})?) *· *(?P<description>[^·\n]+) *· *"
+    r"r\$ *(?P<amount>[0-9][0-9.,]*)(?:[ \n].*)?",
+    re.IGNORECASE | re.DOTALL,
+)
+CATEGORY_PICK = re.compile(r"(?:escolher|trocar|mudar|ver) (?:a )?categorias?|categorias?")
+CATEGORY_LABEL = re.compile(r"(?:categoria|cartegoria)(?:\s*:\s*|\s+)(.+)", re.IGNORECASE)
 COPY_TIME_SUFFIX = re.compile(
     r"(?P<date>\b[0-9]{1,2}/(?:1[0-2]|0?[1-9])(?:/(?:19|20|21)[0-9]{2})?)"
     r"(?:(?:[01][0-9]|2[0-3]):[0-5][0-9])+$"
@@ -208,7 +217,7 @@ def expense_pages(user_id, month, *, edit=False):
             category = " ".join((row["category"] or "Sem categoria").split())[:55]
             status = "Pago" if row["paid"] else "Em aberto"
             lines.append(
-                f"{row['due_date']:%d/%m} · {description} · {brl(row['amount'])}\n"
+                f"{row['due_date']:%d/%m/%Y} · {description} · {brl(row['amount'])}\n"
                 f"{category} · {status}"
             )
             if edit:
@@ -218,6 +227,43 @@ def expense_pages(user_id, month, *, edit=False):
                 }])
         title = heading if not start else f"{heading} (continuação)"
         yield title + "\n\n" + "\n\n".join(lines), {"inline_keyboard": buttons} if edit else None
+
+
+def find_copied_expense(user_id, request, today):
+    due = telegram_ai.extract_date("1", [request["due"]], today)
+    amount = telegram_ai.money_at([request["amount"]], 1)
+    description = telegram_ai.normalize(request["description"].strip())
+    rows = repos.get_month_snapshot(user_id, due.month, due.year)["rows"]
+    return [
+        row for row in rows
+        if row["due_date"] == due and row["amount"] == amount
+        and telegram_ai.normalize(" ".join(row["description"].split())[:160]) == description
+    ]
+
+
+def send_category_picker(token, chat_id, user_id, draft_id, page=0):
+    categories = repos.list_categories(user_id)
+    if not categories:
+        telegram_api(token, "sendMessage", chat_id=chat_id, text="Sua conta ainda não tem categorias cadastradas.")
+        return
+    size = 8
+    last_page = (len(categories) - 1) // size
+    page = min(page, last_page)
+    keyboard = [[{
+        "text": category["name"][:55], "callback_data": f"cat:{draft_id}:{category['id']}",
+    }] for category in categories[page * size:(page + 1) * size]]
+    navigation = []
+    if page > 0:
+        navigation.append({"text": "Anterior", "callback_data": f"cats:{draft_id}:{page - 1}"})
+    if page < last_page:
+        navigation.append({"text": "Mais categorias", "callback_data": f"cats:{draft_id}:{page + 1}"})
+    if navigation:
+        keyboard.append(navigation)
+    telegram_api(
+        token, "sendMessage", chat_id=chat_id,
+        text=f"Escolha uma categoria ({page + 1}/{last_page + 1}).",
+        reply_markup={"inline_keyboard": keyboard},
+    )
 
 
 def category_words(value):
@@ -319,7 +365,9 @@ def send_draft(token, chat_id, draft):
             f"{'Primeiro vencimento' if count > 1 else 'Vencimento'}: {due:%d/%m/%Y}"
             "\n\nSe quiser corrigir algo, me diga o que mudar."
         ),
-        reply_markup={"inline_keyboard": [buttons]},
+        reply_markup={"inline_keyboard": [
+            buttons, [{"text": "Escolher categoria", "callback_data": f"cats:{draft['id']}:0"}],
+        ]},
     )
 
 
@@ -353,8 +401,22 @@ def process_message(token, bot_id, telegram_id, message):
     help_requested = plain in {"/start", "/ajuda", "ajuda", "me ajuda", "como funciona"}
     user_id = telegram_store.linked_user(telegram_id)
     if user_id is None:
-        if greeting or help_requested:
-            reply(f"Oi! Falta vincular sua conta do Controle Financeiro. Seu ID do Telegram é {telegram_id}.")
+        code = lowered.removeprefix("codigo ").strip()
+        if telegram_link.CODE_FORMAT.fullmatch(code):
+            if telegram_link.accept_code(bot_id, telegram_id, code):
+                reply("Conta vinculada! Agora você pode pedir um resumo ou enviar uma despesa.")
+            else:
+                reply("Código inválido ou vencido. Diga “oi” para gerar um link novo.")
+            return
+        link = telegram_link.issue_link(bot_id, telegram_id)
+        if link:
+            reply(
+                "Para usar o bot, entre com seu usuário e senha na página do Controle Financeiro. "
+                "Depois volte a esta conversa e envie o código que aparecer na página.",
+                reply_markup={"inline_keyboard": [[{"text": "Vincular minha conta", "url": link}]]},
+            )
+        else:
+            reply("Use o link de vínculo que acabei de enviar. Se precisar de outro, tente em instantes.")
         return
     if help_requested:
         reply(HELP)
@@ -393,6 +455,33 @@ def process_message(token, bot_id, telegram_id, message):
         send_draft(token, telegram_id, draft)
         return
 
+    selection = COPIED_EXPENSE.fullmatch(content)
+    if selection:
+        try:
+            rows = find_copied_expense(user_id, selection, now.date())
+        except ValueError:
+            rows = []
+        if len(rows) == 1:
+            edit_draft = telegram_store.open_payment_for_edit(
+                user_id, telegram_id, bot_id, message_id, rows[0]["id"], from_message=True,
+            )
+            if edit_draft:
+                send_draft(token, telegram_id, edit_draft)
+                return
+        reply("Não identifiquei uma despesa única com esses dados. Diga “editar despesas” e escolha pelo botão.")
+        return
+
+    def pick_latest_category():
+        previous = telegram_store.latest_draft(user_id, telegram_id, bot_id, message_id)
+        if previous:
+            send_category_picker(token, telegram_id, user_id, previous["id"])
+        else:
+            reply("Abra uma despesa com “editar despesas” ou envie um lançamento para escolher a categoria.")
+
+    if CATEGORY_PICK.fullmatch(plain):
+        pick_latest_category()
+        return
+
     def apply_revision(original, updated, category=None):
         if original is None:
             reply("Para corrigir um lançamento já salvo, diga “editar despesas” e escolha na lista.")
@@ -426,7 +515,7 @@ def process_message(token, bot_id, telegram_id, message):
             return
         other_field = r"\b(?:valor|vencimento|descricao|compra|parcelas?)\b"
         if CATEGORY_LABEL.fullmatch(content) and not re.search(other_field, plain):
-            reply("Não encontrei essa categoria na sua conta. Qual é o nome dela no app?")
+            pick_latest_category()
             return
 
     def preview_expense(expense):
@@ -484,7 +573,8 @@ def process_message(token, bot_id, telegram_id, message):
                         if "category_tokens" in result else result["category"])
                 category = category_for_change(user_id, name)
                 if category is None:
-                    raise ValueError("Não encontrei essa categoria na sua conta. Qual é o nome dela no app?")
+                    send_category_picker(token, telegram_id, user_id, original["id"])
+                    return
         except (ValueError, TypeError, OverflowError) as error:
             reply(str(error))
             return
@@ -525,6 +615,43 @@ def process_update(token, update):
     bot_id = int(token.partition(":")[0])
     if not callback:
         process_message(token, bot_id, telegram_id, message)
+        return
+
+    category_action = re.fullmatch(r"(cats|cat):([0-9]{1,10}):([0-9]{1,10})", callback.get("data") or "")
+    if category_action:
+        user_id = telegram_store.linked_user(telegram_id)
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        if user_id is None:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Diga “oi” para vincular sua conta primeiro.")
+            return
+        action, raw_draft_id, raw_value = category_action.groups()
+        draft_id, value = int(raw_draft_id), int(raw_value)
+        draft = telegram_store.get_pending_draft(user_id, telegram_id, bot_id, draft_id)
+        if draft is None:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa prévia não está mais em aberto.")
+            return
+        if action == "cats":
+            send_category_picker(token, telegram_id, user_id, draft_id, value)
+            return
+        category = next((row for row in repos.list_categories(user_id) if row["id"] == value), None)
+        if category is None:
+            send_category_picker(token, telegram_id, user_id, draft_id)
+            return
+        update_id = update.get("update_id")
+        if type(update_id) is not int or update_id <= 0:
+            return
+        expense = draft["expense"]
+        if expense.get("category_id") == category["id"]:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa categoria já está selecionada na prévia.")
+            return
+        updated = {**expense, "category_id": category["id"], "category": category["name"]}
+        if updated.get("payment_id"):
+            updated["edit_changed"] = True
+        result = telegram_store.replace_draft(user_id, telegram_id, bot_id, -update_id, draft_id, updated)
+        if result:
+            send_draft(token, telegram_id, result)
+        else:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa prévia foi alterada ou expirou.")
         return
 
     match = re.fullmatch(r"(save|cancel|edit):([0-9]{1,10})", callback.get("data") or "")

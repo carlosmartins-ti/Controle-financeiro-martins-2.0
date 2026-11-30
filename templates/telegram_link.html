@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Vincular Telegram | Controle Financeiro</title>
+  <style>
+    body { font: 1rem system-ui, sans-serif; margin: 0; padding: 1.5rem; background: #f4f6f8; color: #17212d; }
+    main { box-sizing: border-box; max-width: 28rem; margin: 3rem auto; padding: 1.6rem; background: white; border-radius: .75rem; }
+    h1 { margin: 0 0 1rem; font-size: 1.45rem; }
+    label, input, button { display: block; width: 100%; box-sizing: border-box; }
+    label { margin-top: 1rem; }
+    input, button { padding: .7rem; font: inherit; border-radius: .4rem; }
+    input { border: 1px solid #798391; margin-top: .3rem; }
+    button { margin-top: 1.2rem; border: 0; background: #08733e; color: white; cursor: pointer; }
+    output { display: block; font-size: 1.8rem; font-weight: 650; letter-spacing: .14em; }
+    .error { color: #9f1919; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Vincular Telegram</h1>
+    {% if code %}
+      <p>Volte à conversa privada com o bot Martins Finance e envie este código para concluir o vínculo.</p>
+      <output>{{ code }}</output>
+    {% endif %}
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    {% if token %}
+      <p>Use seu usuário e sua senha do Controle Financeiro. Depois, confirme o vínculo com o código mostrado nesta página.</p>
+      <form method="post" action="/telegram/vincular">
+        <input type="hidden" name="chave" value="{{ token }}">
+        <label for="username">Usuário</label>
+        <input id="username" name="username" autocomplete="username" maxlength="128" required>
+        <label for="password">Senha</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button type="submit">Gerar código de vínculo</button>
+      </form>
+    {% endif %}
+  </main>
+</body>
+</html>

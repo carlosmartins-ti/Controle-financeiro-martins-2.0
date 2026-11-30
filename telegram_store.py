@@ -28,7 +28,7 @@ def linked_user(telegram_id):
         cur.execute(
             """
             SELECT id FROM users
-            WHERE telegram_id = %s AND NOT COALESCE(is_superuser, FALSE)
+            WHERE telegram_id = %s AND NOT COALESCE(is_superuser, FALSE) AND telegram_verified_at IS NOT NULL
             """,
             (telegram_id,),
         )
@@ -60,12 +60,25 @@ def save_draft(user_id, telegram_id, bot_id, message_id, expense):
             INSERT INTO telegram_drafts (user_id, telegram_id, bot_id, source_message_id, expense)
             SELECT id, %s, %s, %s, %s
             FROM users
-            WHERE id = %s AND telegram_id = %s AND NOT COALESCE(is_superuser, FALSE)
+            WHERE id = %s AND telegram_id = %s AND NOT COALESCE(is_superuser, FALSE) AND telegram_verified_at IS NOT NULL
             ON CONFLICT (bot_id, telegram_id, source_message_id) DO NOTHING
             """,
             (telegram_id, bot_id, message_id, Json(expense), user_id, telegram_id),
         )
     return find_draft(user_id, telegram_id, bot_id, message_id)
+
+
+def get_pending_draft(user_id, telegram_id, bot_id, draft_id):
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT id, expense FROM telegram_drafts
+            WHERE id = %s AND user_id = %s AND telegram_id = %s AND bot_id = %s
+              AND status = 'pending' AND created_at + %s > NOW()
+            """,
+            (draft_id, user_id, telegram_id, bot_id, DRAFT_LIFETIME),
+        )
+        return cur.fetchone()
 
 
 def latest_draft(user_id, telegram_id, bot_id, message_id):
@@ -83,9 +96,9 @@ def latest_draft(user_id, telegram_id, bot_id, message_id):
         return cur.fetchone()
 
 
-def open_payment_for_edit(user_id, telegram_id, bot_id, update_id, payment_id):
+def open_payment_for_edit(user_id, telegram_id, bot_id, update_id, payment_id, *, from_message=False):
     # IDs negativos distinguem callbacks das mensagens da conversa.
-    message_id = -update_id
+    message_id = update_id if from_message else -update_id
     draft = find_draft(user_id, telegram_id, bot_id, message_id)
     if draft:
         return draft
@@ -119,7 +132,7 @@ def replace_draft(user_id, telegram_id, bot_id, message_id, original_id, expense
         cur.execute(
             """
             SELECT id FROM users
-            WHERE id = %s AND telegram_id = %s AND NOT COALESCE(is_superuser, FALSE)
+            WHERE id = %s AND telegram_id = %s AND NOT COALESCE(is_superuser, FALSE) AND telegram_verified_at IS NOT NULL
             FOR UPDATE
             """,
             (user_id, telegram_id),
@@ -173,7 +186,7 @@ def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
         cur.execute(
             """
             SELECT id FROM users
-            WHERE id = %s AND telegram_id = %s AND NOT COALESCE(is_superuser, FALSE)
+            WHERE id = %s AND telegram_id = %s AND NOT COALESCE(is_superuser, FALSE) AND telegram_verified_at IS NOT NULL
             FOR SHARE
             """,
             (user_id, telegram_id),
