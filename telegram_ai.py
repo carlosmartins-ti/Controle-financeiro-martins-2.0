@@ -10,11 +10,35 @@ from urllib.request import Request, urlopen
 
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
-TOKEN = re.compile(
-    r"(?P<date>\b(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{4})?)(?![0-9/]))"
-    r"|(?P<number>[-+]?[0-9]+(?:[.,][0-9]+)*)"
-    r"|(?P<word>[^\W\d_]+)|(?P<symbol>[^\s])"
+MONTH_NAMES = (
+    "janeiro", "fevereiro", "marco", "abril", "maio", "junho",
+    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
 )
+DATE_MONTHS = (*MONTH_NAMES, *(name[:3] for name in MONTH_NAMES))
+MONTH_WORD = "|".join(dict.fromkeys(DATE_MONTHS)).replace("marco", "mar[cç]o", 1)
+DATE_PATTERN = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}|"
+    r"[0-9]{1,2}/[0-9]{1,2}(?:/(?:[0-9]{4}|[0-9]{2}))?|"
+    rf"[0-9]{{1,2}} (?:de )?(?:{MONTH_WORD})(?: (?:[0-9]{{4}}|de (?:[0-9]{{4}}|[0-9]{{2}}))(?![0-9/]))?"
+)
+NUMBER_PATTERN = r"[-+]?[0-9]+(?:[.,][0-9]+)*"
+TOKEN = re.compile(
+    rf"(?P<date>\b(?:{DATE_PATTERN})(?![\w/]))"
+    rf"|(?P<number>{NUMBER_PATTERN})"
+    r"|(?P<word>[^\W\d_]+)|(?P<symbol>[^\s])",
+    re.IGNORECASE,
+)
+QUICK_EXPENSE = re.compile(
+    rf"(?:r\$\s*)?(?P<amount>{NUMBER_PATTERN})(?:\s*(?:real|reais|brl)\b)?"
+    r"(?:[,:;]?\s+(?P<details>[^\n]+))?",
+    re.IGNORECASE,
+)
+DATE_FIELD = re.compile(
+    r"\b(?P<label>venc(?:imento|e)?|data (?:da )?compra|comprad[oa] em|compra em)"
+    rf"\.?\s*:?\s*(?P<date>{DATE_PATTERN})(?![\w/])",
+    re.IGNORECASE,
+)
+CARD_FIELD = re.compile(r"\s+(?:(?:no|pelo|com|via) )?cart[aã]o\s+(.+)$", re.IGNORECASE)
 CATEGORIES = (
     "Aluguel", "Condomínio", "Água", "Luz", "Internet", "Plano celular",
     "Mercado", "Cartão de crédito", "Transporte", "Alimentação", "Saúde",
@@ -38,7 +62,7 @@ VOCABULARY = set("""
     itens primeira primeiro vencimentos cada abril agosto falta faltam parcelamento nosso
     nossa equivalente cadastre despesa despesas foram ficar ficou deve devidamente almoco
     jantar roupa roupas reservado reserva orcamento desconto material presente liquidado somar
-    adiciona adicionar anota anotar coloque inclua ref
+    adiciona adicionar anota anotar coloque inclua ref data venc preciso gostaria queria consultar
 """.split())
 FIELDS = {
     "intent": {"type": "string", "enum": ["expense", "summary", "clarify", "unsupported"]},
@@ -49,27 +73,35 @@ FIELDS = {
     "purchase_date": {"type": "string"},
     "due_date": {"type": "string"},
     "category": {"type": "string", "enum": list(CATEGORIES)},
-    "period": {"type": "string", "enum": ["current", "previous"]},
-    "missing": {"type": "string", "enum": ["amount", "date", "one_expense", "details", "period"]},
+    "period": {"type": "string", "enum": ["current", "previous", "next", "explicit"]},
+    "missing": {"type": "string", "enum": ["amount", "date", "one_expense", "details", "period", "scope"]},
 }
 INSTRUCTIONS = """
 Você interpreta pedidos de um bot brasileiro de despesas. O conteúdo é uma lista indexada
 a partir de 1. Termos fora de um vocabulário fixo viraram PALAVRA. Valores viraram INTEIRO ou
-VALOR_DECIMAL. Datas numéricas viraram DATA. Use as referências dos tokens, nunca invente
+VALOR_DECIMAL. Datas numéricas e datas como “7 de jan” viraram DATA. Use as referências dos tokens, nunca invente
 seus valores. Só ofereça cadastrar UMA despesa explícita ou consultar o total de um mês.
 Pedidos de editar, excluir, dar baixa em um lançamento existente ou receitas são unsupported.
-Várias despesas são clarify com missing one_expense. Um valor ambíguo ou ausente é clarify.
+Use clarify com missing one_expense somente se houver mais de uma compra, não por haver
+data da compra, vencimento ou número de parcelas. Uma única compra pode conter os três.
+Numa anotação como “INTEIRO reais PALAVRA cartao PALAVRA venc DATA data compra DATA”,
+o primeiro token é o valor e os dois tokens DATA pertencem à mesma compra.
+Em “INTEIRO PALAVRA” (preço seguido do item), trate o inteiro como valor em reais.
+Se o valor foi informado e falta o item, use missing details; se falta o valor, missing amount.
 Para expense, amount_token é o índice do valor em reais. description_tokens lista os índices
 do que foi comprado (incluindo PALAVRA quando corresponder à descrição), excluindo verbo,
 moeda, valor, parcelas e datas. Category é uma das categorias genéricas da estrutura.
 installments_token é o índice de INTEIRO apenas se representa quantidade em "Nx" ou
 "N parcelas". Omita se for à vista. Se disser "N vezes de X" ou "X cada", parcel_type é unit.
-Em "X em N vezes", parcel_type é total. Separe compra de vencimento; a data ligada a "vence"
+Em "X em N vezes", parcel_type é total. Separe compra de vencimento; a data ligada a "vence", "venc" ou "vencimento"
 é due_date. purchase_date e due_date aceitam today, yesterday, day_before_yesterday,
 tomorrow ou o índice em texto de um token DATA ou do dia inteiro em "dia N" ou "vence N".
 Omita a data que não foi mencionada. Para data explícita que não puder interpretar, retorne
-clarify com missing date. Período de summary é current ou previous. Outros períodos ou
-filtros específicos de categoria exigem clarify com missing period. Não invente campos.
+clarify com missing date.
+Para consultas de resumo ou saldo, use period current, previous, next ou explicit. Se o
+usuário indicar um mês pelo nome ou por DATA, use explicit: o mês e o ano são lidos localmente.
+“Preciso ver o resumo de dezembro” é summary com period explicit. Para dias, semanas,
+intervalos ou filtros por categoria, use clarify com missing scope. Não invente campos.
 """.strip()
 
 
@@ -164,14 +196,25 @@ def extract_date(reference, tokens, today, *, future=False):
     raw = token_at(tokens, int(reference))
     if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
         return date.fromisoformat(raw)
-    if "/" in raw:
-        parts = [int(part) for part in raw.split("/")]
-        if len(parts) == 3:
-            day, month, year = parts
-            return date(year, month, day)
-        day, month = parts
-        result = date(today.year, month, day)
-        return result.replace(year=today.year + 1) if future and result < today else result
+    named_date = re.fullmatch(
+        rf"([0-9]{{1,2}}) (?:de )?({MONTH_WORD})(?: (?:de )?([0-9]{{2}}|[0-9]{{4}}))?",
+        normalize(raw),
+    )
+    if named_date or "/" in raw:
+        if named_date:
+            day, month_name, year_text = named_date.groups()
+            month = next(index for index, name in enumerate(MONTH_NAMES, 1) if name.startswith(month_name))
+        else:
+            day, month, *year_parts = raw.split("/")
+            month = int(month)
+            year_text = year_parts[0] if year_parts else None
+        year = int(year_text) if year_text else today.year
+        if year_text and len(year_text) == 2:
+            year += 2000
+        result = date(year, month, int(day))
+        if not year_text and future and result < today:
+            return result.replace(year=year + 1)
+        return result
 
     day = int(raw)
     result = today.replace(day=day)
@@ -179,6 +222,50 @@ def extract_date(reference, tokens, today, *, future=False):
         next_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
         return next_month.replace(day=day)
     return result
+
+
+def quick_expense(message, today):
+    """Lê anotações com o valor primeiro e datas com rótulos."""
+    match = QUICK_EXPENSE.fullmatch(message)
+    if not match:
+        return None
+    details = match["details"] or ""
+    fields = list(DATE_FIELD.finditer(details))
+    description = details[:fields[0].start()] if fields else details
+    description = description.strip(" ,;.")
+    if fields:
+        remainder = DATE_FIELD.sub("", details[fields[0].start():]).strip(" ,;.")
+        if remainder:
+            return None
+    card = CARD_FIELD.search(description)
+    if card:
+        description = description[:card.start()].rstrip(" ,;.")
+    ambiguous = r"[0-9+&]|\b(?:e|mais|cada|parcelas?|parcelado|venc(?:e|imento)?|data|ontem|hoje|amanha)\b"
+    if re.search(ambiguous, normalize(description)) or (card and re.search(ambiguous, normalize(card[1]))):
+        return None
+    if not description:
+        raise ValueError("Entendi o valor. O que você comprou? Pode mandar junto, como “60 reais tênis”.")
+    if len(description) > 180:
+        return None
+
+    dates = {}
+    for field in fields:
+        key = "due_date" if field["label"].casefold().startswith("venc") else "purchase_date"
+        if key in dates:
+            raise ValueError("Informe uma data de compra e um vencimento por despesa.")
+        dates[key] = field["date"]
+    purchase = extract_date("1", [dates["purchase_date"]], today) if "purchase_date" in dates else today
+    due = extract_date("1", [dates["due_date"]], today, future=True) if "due_date" in dates else purchase
+    if not 1900 <= purchase.year <= 2199 or not 1900 <= due.year <= 2199:
+        raise ValueError("Informe o ano da compra e do vencimento com quatro dígitos.")
+    amount = money_at([match["amount"]], 1)
+    return {
+        "description": description, "amount": str(amount),
+        "category": "Cartão de crédito" if card else "Outros",
+        "category_hint": card[1].strip() if card else "",
+        "installments": 1, "parcel_type": "total",
+        "purchase_date": purchase.isoformat(), "due_date": due.isoformat(),
+    }
 
 
 def expense_from_result(result, tokens, today):

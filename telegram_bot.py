@@ -31,18 +31,22 @@ HELP = (
 )
 GREETING = r"(?:oi+|ola|opa|e ai|bom dia|boa tarde|boa noite)"
 GREETING_ONLY = re.compile(fr"{GREETING}(?: (?:tudo bem|tudo bom|beleza|como vai))?")
-MONTH_NAMES = (
-    "janeiro", "fevereiro", "marco", "abril", "maio", "junho",
-    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
-)
+MONTH_NAMES = telegram_ai.MONTH_NAMES
 MONTH_REFERENCE = re.compile(
     r"(?:(?P<number>[0-9]{1,2}) */ *(?P<numeric_year>[0-9]{1,4})|"
     rf"(?P<name>{'|'.join(MONTH_NAMES)})(?: (?:de )?(?P<named_year>[0-9]{{2,4}}))?)"
 )
+MONTH_MENTION = re.compile(
+    rf"(?<![\w/])(?:mes (?:anterior|passado|seguinte|que vem|atual)|proximo mes|"
+    rf"{MONTH_REFERENCE.pattern})(?![\w/]| */)"
+)
+AI_RELATIVE_PERIODS = {"current": None, "previous": "mes anterior", "next": "proximo mes"}
 SUMMARY_REQUEST = re.compile(
-    fr"(?:{GREETING} )?"
-    r"(?:(?:me )?(?:da|de|manda|mande|mostra|mostre|traz|traga|quero(?: ver| saber)?|"
-    r"pode (?:me )?(?:mostrar|dar|mandar|dizer)|diz|diga|passa|passe|faz|faca|ver) )?"
+    fr"(?:{GREETING} )?(?:por favor )?"
+    r"(?:(?:eu )?(?:preciso|quero|queria|gostaria)(?: de)? )?"
+    r"(?:(?:me )?(?:da|de|manda|mande|mostra|mostre|traz|traga|"
+    r"pode (?:me )?(?:mostrar|dar|mandar|dizer)|diz|diga|passa|passe|faz|faca|"
+    r"ver|saber|consultar|conferir|ter|receber) )?"
     r"(?:(?:um|o|as|os|meu|minha|minhas|meus) )?"
     r"(?:resumo(?: (?:financeiro|dos gastos))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
     r"contas em aberto|contas a pagar|quanto (?:eu )?(?:gastei|ja paguei|paguei)|"
@@ -58,6 +62,7 @@ CLARIFICATIONS = {
     "date": "Qual foi a data? Reenvie a despesa com a data no formato DD/MM/AAAA.",
     "one_expense": "Envie uma despesa por mensagem para conferir cada lançamento.",
     "period": "Qual mês você quer consultar? Pode dizer “resumo de dezembro” ou “resumo de 12/2026”.",
+    "scope": "Consigo consultar o total de um mês inteiro. Quer o resumo de qual mês?",
     "details": "Informe a descrição e o valor. Exemplo: “Gastei R$ 45,90 no mercado ontem”.",
 }
 DRAFT_RESULTS = {
@@ -168,7 +173,20 @@ def match_category(user_id, expense):
     categories = {
         telegram_ai.normalize(row["name"]): row for row in repos.list_categories(user_id)
     }
-    row = categories.get(telegram_ai.normalize(expense["description"])) or categories.get(name)
+    row = None
+    hint = telegram_ai.normalize(expense.get("category_hint", ""))
+    if hint:
+        # Os nomes do cartão podem aparecer como “Itaú” ou “Cartão de crédito Itaú”.
+        card_prefix = r"^cartao(?: de credito)?(?: do| da| de)? +(?:- *)?"
+        hint = re.sub(r"^(?:de credito|do|da|de) +", "", hint)
+        matches = [
+            category for key, category in categories.items()
+            if re.sub(card_prefix, "", key) == hint
+        ]
+        if len(matches) == 1:
+            row = matches[0]
+
+    row = row or categories.get(telegram_ai.normalize(expense["description"])) or categories.get(name)
     row = row or categories.get("outros")
     expense["category_id"] = row["id"] if row else None
     expense["category"] = row["name"] if row else "Sem categoria"
@@ -217,6 +235,14 @@ def process_message(token, bot_id, telegram_id, message):
     def reply(text):
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text)
 
+    def reply_summary(today, period=None):
+        try:
+            month = summary_month(today, period)
+        except ValueError as error:
+            reply(str(error))
+            return
+        reply(summary(user_id, month))
+
     content = message.get("text")
     if not isinstance(content, str) or not content.strip():
         return
@@ -247,12 +273,7 @@ def process_message(token, bot_id, telegram_id, message):
     now = datetime.now(LOCAL_ZONE)
     request = SUMMARY_REQUEST.fullmatch(plain.removeprefix("/"))
     if request:
-        try:
-            month = summary_month(now.date(), request["period"])
-        except ValueError as error:
-            reply(str(error))
-            return
-        reply(summary(user_id, month))
+        reply_summary(now.date(), request["period"])
         return
     if lowered.startswith("/"):
         reply(HELP)
@@ -269,6 +290,21 @@ def process_message(token, bot_id, telegram_id, message):
     draft = telegram_store.find_draft(user_id, telegram_id, bot_id, message_id)
     if draft is not None:
         send_draft(token, telegram_id, draft)
+        return
+
+    def preview_expense(expense):
+        match_category(user_id, expense)
+        draft = telegram_store.save_draft(user_id, telegram_id, bot_id, message_id, expense)
+        send_draft(token, telegram_id, draft)
+
+    today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
+    try:
+        expense = telegram_ai.quick_expense(content, today)
+    except ValueError as error:
+        reply(str(error))
+        return
+    if expense is not None:
+        preview_expense(expense)
         return
 
     key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -288,11 +324,15 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     intent = result.get("intent")
-    today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
-    if intent == "summary" and result.get("period") in {"current", "previous"}:
-        period = "mes anterior" if result["period"] == "previous" else None
-        reply(summary(user_id, summary_month(today, period)))
-        return
+    if intent == "summary":
+        # O Gemini identifica o pedido, e o mês real é lido da mensagem local.
+        periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(plain)))
+        if len(periods) == 1:
+            reply_summary(today, periods[0])
+            return
+        if not periods and result.get("period") in AI_RELATIVE_PERIODS:
+            reply_summary(today, AI_RELATIVE_PERIODS[result["period"]])
+            return
     if intent in {"clarify", "summary"}:
         reason = result.get("missing", "period" if intent == "summary" else "details")
         reply(CLARIFICATIONS.get(str(reason), CLARIFICATIONS["details"]))
@@ -308,9 +348,7 @@ def process_message(token, bot_id, telegram_id, message):
             "Exemplo: “Celular por R$ 1.200 em 6x, vence 10/12/2026”."
         )
         return
-    match_category(user_id, expense)
-    draft = telegram_store.save_draft(user_id, telegram_id, bot_id, message_id, expense)
-    send_draft(token, telegram_id, draft)
+    preview_expense(expense)
 
 
 def process_update(token, update):
