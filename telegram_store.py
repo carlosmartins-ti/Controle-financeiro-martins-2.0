@@ -68,6 +68,68 @@ def save_draft(user_id, telegram_id, bot_id, message_id, expense):
     return find_draft(user_id, telegram_id, bot_id, message_id)
 
 
+def change_draft_category(user_id, telegram_id, bot_id, message_id, category):
+    """Substitui uma única prévia pendente, invalidando os botões da anterior."""
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT id FROM users
+            WHERE id = %s AND telegram_id = %s AND NOT COALESCE(is_superuser, FALSE)
+            FOR UPDATE
+            """,
+            (user_id, telegram_id),
+        )
+        if cur.fetchone() is None:
+            return "missing", None
+        cur.execute(
+            """
+            SELECT id, status, expense, created_at
+            FROM telegram_drafts
+            WHERE user_id = %s AND telegram_id = %s AND bot_id = %s AND source_message_id = %s
+            """,
+            (user_id, telegram_id, bot_id, message_id),
+        )
+        previous_result = cur.fetchone()
+        if previous_result:
+            return "updated", previous_result
+
+        cur.execute(
+            """
+            SELECT id, expense
+            FROM telegram_drafts
+            WHERE user_id = %s AND telegram_id = %s AND bot_id = %s AND source_message_id < %s
+              AND status = 'pending' AND created_at + %s > NOW()
+            ORDER BY source_message_id DESC
+            LIMIT 2
+            FOR UPDATE
+            """,
+            (user_id, telegram_id, bot_id, message_id, DRAFT_LIFETIME),
+        )
+        pending = cur.fetchall()
+        if len(pending) != 1:
+            return ("multiple" if pending else "missing"), None
+
+        original = pending[0]
+        expense = {**original["expense"], "category_id": category["id"], "category": category["name"]}
+        cur.execute(
+            """
+            INSERT INTO telegram_drafts (user_id, telegram_id, bot_id, source_message_id, expense)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (bot_id, telegram_id, source_message_id) DO NOTHING
+            RETURNING id, status, expense, created_at
+            """,
+            (user_id, telegram_id, bot_id, message_id, Json(expense)),
+        )
+        draft = cur.fetchone()
+        if draft is None:
+            return "missing", None
+        cur.execute(
+            "UPDATE telegram_drafts SET status = 'cancelled', expense = NULL WHERE id = %s",
+            (original["id"],),
+        )
+        return "updated", draft
+
+
 def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
     with transaction() as cur:
         cur.execute(

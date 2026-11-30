@@ -262,7 +262,6 @@ def quick_expense(message, today):
     return {
         "description": description, "amount": str(amount),
         "category": "Cartão de crédito" if card else "Outros",
-        "category_hint": card[1].strip() if card else "",
         "installments": 1, "parcel_type": "total",
         "purchase_date": purchase.isoformat(), "due_date": due.isoformat(),
     }

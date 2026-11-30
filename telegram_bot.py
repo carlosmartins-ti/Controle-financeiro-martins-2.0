@@ -57,6 +57,17 @@ SUMMARY_REQUEST = re.compile(
     rf"(?:(?:de|em|para|do mes de|no mes de|para o mes de) )?{MONTH_REFERENCE.pattern}))?"
     r"(?: por favor)?"
 )
+COPY_TIME_SUFFIX = re.compile(
+    r"(?P<date>\b[0-9]{1,2}/(?:1[0-2]|0?[1-9])(?:/(?:19|20|21)[0-9]{2})?)"
+    r"(?:(?:[01][0-9]|2[0-3]):[0-5][0-9])+$"
+)
+CARD_LEAD = r"cartao(?: de credito)?(?: do| da| de)? "
+CARD_ALIASES = {"bb": ("bb", "b b", "banco do brasil"), "itau": ("itau", "banco itau")}
+CARD_CORRECTION = re.compile(
+    r"(?:(?:despesa|categoria)(?: do| no| para o)? |"
+    r"(?:(?:muda|troca|corrige)(?: a categoria)?(?: para o| pro| para)? )|"
+    r"essa despesa (?:e do|e no|foi no) )?(?P<card>cartao[ a-z0-9]*)"
+)
 CLARIFICATIONS = {
     "amount": "Qual foi o valor? Reenvie a descrição e o valor em uma única mensagem.",
     "date": "Qual foi a data? Reenvie a despesa com a data no formato DD/MM/AAAA.",
@@ -168,26 +179,51 @@ def summary(user_id, month):
     )
 
 
-def match_category(user_id, expense):
-    name = telegram_ai.normalize(expense["category"])
-    categories = {
-        telegram_ai.normalize(row["name"]): row for row in repos.list_categories(user_id)
-    }
-    row = None
-    hint = telegram_ai.normalize(expense.get("category_hint", ""))
-    if hint:
-        # Os nomes do cartão podem aparecer como “Itaú” ou “Cartão de crédito Itaú”.
-        card_prefix = r"^cartao(?: de credito)?(?: do| da| de)? +(?:- *)?"
-        hint = re.sub(r"^(?:de credito|do|da|de) +", "", hint)
-        matches = [
-            category for key, category in categories.items()
-            if re.sub(card_prefix, "", key) == hint
-        ]
-        if len(matches) == 1:
-            row = matches[0]
+def category_words(value):
+    return " ".join(re.findall(r"[a-z0-9]+", telegram_ai.normalize(value)))
 
-    row = row or categories.get(telegram_ai.normalize(expense["description"])) or categories.get(name)
-    row = row or categories.get("outros")
+
+def card_category(categories, message, *, exact=False):
+    text = category_words(message)
+    match = re.fullmatch if exact else re.search
+    specific_cards = []
+    generic_card = None
+    for category in categories:
+        name = category_words(category["name"])
+        if name == "cartao de credito":
+            generic_card = category
+            continue
+        bank = re.sub(rf"^{CARD_LEAD}", "", name)
+        if bank == name or not bank:
+            continue
+        aliases = next((names for names in CARD_ALIASES.values() if bank in names), (bank,))
+        bank_pattern = "|".join(re.escape(alias) for alias in aliases)
+        found = match(rf"\b{CARD_LEAD}(?:{bank_pattern})\b", text)
+        if found:
+            specific_cards.append((found.start(), len(found[0]), category))
+    if specific_cards:
+        if len({start for start, _, _ in specific_cards}) > 1:
+            return None
+        longest = max(length for _, length, _ in specific_cards)
+        matches = [category for _, length, category in specific_cards if length == longest]
+        if len(matches) == 1:
+            return matches[0]
+        exact_names = [category for category in matches if match(rf"\b{re.escape(category_words(category['name']))}\b", text)]
+        return exact_names[0] if len(exact_names) == 1 else None
+    if generic_card and match(r"\bcartao de credito\b", text):
+        return generic_card
+    return None
+
+
+def match_category(user_id, expense, message):
+    user_categories = repos.list_categories(user_id)
+    categories = {category_words(row["name"]): row for row in user_categories}
+    row = (
+        card_category(user_categories, message)
+        or categories.get(category_words(expense["description"]))
+        or categories.get(category_words(expense["category"]))
+        or categories.get("outros")
+    )
     expense["category_id"] = row["id"] if row else None
     expense["category"] = row["name"] if row else "Sem categoria"
 
@@ -246,7 +282,7 @@ def process_message(token, bot_id, telegram_id, message):
     content = message.get("text")
     if not isinstance(content, str) or not content.strip():
         return
-    content = content.strip()
+    content = COPY_TIME_SUFFIX.sub(r"\g<date>", content.strip())
     lowered = telegram_ai.normalize(content)
     if lowered == "/id":
         reply(f"Seu ID do Telegram é {telegram_id}. Use-o para vincular a conta do app.")
@@ -292,8 +328,23 @@ def process_message(token, bot_id, telegram_id, message):
         send_draft(token, telegram_id, draft)
         return
 
+    correction = CARD_CORRECTION.fullmatch(plain)
+    if correction:
+        category = card_category(repos.list_categories(user_id), correction["card"], exact=True)
+        if category:
+            status, draft = telegram_store.change_draft_category(
+                user_id, telegram_id, bot_id, message_id, category,
+            )
+            if status == "updated":
+                send_draft(token, telegram_id, draft)
+            elif status == "multiple":
+                reply("Há mais de uma prévia em aberto. Cancele a que não quer alterar e me diga a categoria de novo.")
+            else:
+                reply(f"Para lançar no {category['name']}, me diga o que você comprou e quanto foi.")
+            return
+
     def preview_expense(expense):
-        match_category(user_id, expense)
+        match_category(user_id, expense, content)
         draft = telegram_store.save_draft(user_id, telegram_id, bot_id, message_id, expense)
         send_draft(token, telegram_id, draft)
 
