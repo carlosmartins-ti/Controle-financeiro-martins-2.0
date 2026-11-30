@@ -751,6 +751,13 @@ def process_message(token, bot_id, telegram_id, message):
 
     def preview_expense(expense):
         match_category(user_id, expense, content)
+        try:
+            expense["description"] = telegram_ai.suggested_expense_name(
+                content, expense["description"], expense["category"],
+            )
+        except ValueError as error:
+            reply(str(error))
+            return
         draft = telegram_store.save_draft(user_id, telegram_id, bot_id, message_id, expense)
         send_draft(token, telegram_id, draft)
 

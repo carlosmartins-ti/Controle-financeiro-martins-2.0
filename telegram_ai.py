@@ -22,6 +22,26 @@ DATE_PATTERN = (
     rf"[0-9]{{1,2}} (?:de )?(?:{MONTH_WORD})(?: (?:[0-9]{{4}}|de (?:[0-9]{{4}}|[0-9]{{2}}))(?![0-9/]))?"
 )
 NUMBER_PATTERN = r"[-+]?[0-9]+(?:[.,][0-9]+)*"
+MARKED_MONEY = re.compile(
+    rf"r\$\s*{NUMBER_PATTERN}|\b{NUMBER_PATTERN}\s*(?:reais?|brl)\b",
+    re.IGNORECASE,
+)
+NAME_PREFIX = re.compile(
+    r"^(?:(?:oi|ol[aá])[,! ]+)?(?:(?:eu\s+)?(?:gastei|paguei|comprei|foi|deu)\b[,: ]*|"
+    r"(?:anota|lan[cç]a|registra)(?:\s+(?:uma|a)\s+despesa)?[,: ]*)",
+    re.IGNORECASE,
+)
+PAYMENT_DETAILS = re.compile(
+    r"\b(?:cart[aã]o|categoria|venc(?:e|imento)?|data (?:da )?compra|compra em|"
+    r"paguei no pix|no pix|via pix|via boleto|[aà] vista|(?:em\s+)?[0-9]+\s*(?:x|vezes|parcelas?)|"
+    r"hoje|ontem|anteontem|amanh[aã])\b",
+    re.IGNORECASE,
+)
+EXPLICIT_NAME = re.compile(r"(?:^|[\s,;])(?:nome(?: da despesa)?|descri[cç][aã]o)\s*:\s*(\S.*)$", re.IGNORECASE)
+GENERIC_NAMES = {
+    "despesa", "gasto", "compra", "pagamento", "outros", "cartao",
+    "cartao de credito", "cartao de debito", "credito", "pix",
+}
 TOKEN = re.compile(
     rf"(?P<date>\b(?:{DATE_PATTERN})(?![\w/]))"
     rf"|(?P<number>{NUMBER_PATTERN})"
@@ -119,7 +139,7 @@ Em “INTEIRO PALAVRA” (preço seguido do item), trate o inteiro como valor em
 Se o valor foi informado e falta o item, use missing details; se falta o valor, missing amount.
 Para expense, amount_token é o índice do valor em reais. description_tokens lista os índices
 do que foi comprado (incluindo PALAVRA quando corresponder à descrição), excluindo verbo,
-moeda, valor, parcelas e datas. Category é uma das categorias genéricas da estrutura.
+moeda, valor, parcelas, cartão, banco e datas. Inclua marca, loja ou finalidade quando explícitas. A descrição é o item que a pessoa comprou, mesmo que apareça antes do valor. Em “PALAVRA INTEIRO reais cartao PALAVRA venc DATA”, o primeiro PALAVRA é o item. Não use o nome da categoria como descrição. Category é uma das categorias genéricas da estrutura.
 installments_token é o índice de INTEIRO apenas se representa quantidade em "Nx" ou
 "N parcelas". Omita se for à vista. Se disser "N vezes de X" ou "X cada", parcel_type é unit.
 Em "X em N vezes", parcel_type é total. Separe compra de vencimento; a data ligada a "vence", "venc" ou "vencimento"
@@ -162,6 +182,74 @@ def masked_tokens(message):
         else:
             masked.append("PALAVRA")
     return original, masked
+
+
+def expense_item_from_message(message):
+    """Recupera o item localmente quando o Gemini não consegue identificar o texto mascarado."""
+    money = list(MARKED_MONEY.finditer(message))
+    if not money:
+        # Sem "R$" ou "reais", só separe quando não houver outro número concorrente.
+        money = list(re.finditer(NUMBER_PATTERN, message))
+    if len(money) != 1:
+        return ""
+    amount = money[0]
+    before = NAME_PREFIX.sub("", message[:amount.start()]).strip(" ,:;.-")
+    before = re.sub(r"\s+(?:por|de|no valor de)$", "", before, flags=re.IGNORECASE)
+    if PAYMENT_DETAILS.match(before):
+        before = ""
+    else:
+        card = CARD_FIELD.search(before)
+        if card:
+            before = before[:card.start()].rstrip(" ,;.-")
+    after = re.split(PAYMENT_DETAILS, message[amount.end():], maxsplit=1)[0].strip(" ,:;.-")
+    after = re.sub(r"^(?:com|de)\s+", "", after, flags=re.IGNORECASE)
+    after = re.sub(r"(?:^|\s+)(?:no|na|pelo|pela|com|via|em)$", "", after, flags=re.IGNORECASE)
+    if before and re.match(r"^(?:no|na|em)\s+\S", after, flags=re.IGNORECASE):
+        return f"{before} {after}"
+    return before or after
+
+
+def suggested_expense_name(message, description, category):
+    explicit = EXPLICIT_NAME.search(message)
+    if explicit:
+        name = explicit[1].strip()
+        if len(name) > 180:
+            raise ValueError("Use um nome de até 180 caracteres para a despesa.")
+        return name
+
+    candidate = expense_item_from_message(message)
+    if normalize(candidate) in GENERIC_NAMES:
+        candidate = ""
+    description = " ".join(description.split()).strip(" ,:;.-")
+    desc_key = normalize(description)
+    category_key = normalize(category)
+    refers_to_card = (
+        bool(desc_key) and category_key.startswith("cartao")
+        and re.search(rf"\b{re.escape(desc_key)}\b", category_key) is not None
+    )
+    if candidate and (
+        not desc_key or desc_key in GENERIC_NAMES or refers_to_card or desc_key == category_key
+        or re.search(rf"\b{re.escape(desc_key)}\b", normalize(candidate))
+    ):
+        description = candidate
+    if not description or normalize(description) in GENERIC_NAMES or (refers_to_card and not candidate):
+        raise ValueError("O que você comprou? Diga o item para eu dar um nome à despesa.")
+
+    description = re.sub(r"\btenis\b", "tênis", description, flags=re.IGNORECASE)
+    description = re.sub(r"\b(uber|shopee|amazon)\b", lambda match: match[0].capitalize(), description, flags=re.IGNORECASE)
+    key = normalize(description)
+    if re.match(r"^uber(?:\s|$)", key):
+        description = f"Corrida de {description}"
+    elif re.match(r"^(?:no |na )?(?:mercado|supermercado)(?:\s|$)", key):
+        if not key.startswith(("no ", "na ")):
+            description = f"no {description}"
+        description = f"Compras {description}"
+    elif re.match(r"^(?:tenis|celular|camisa|carregador|notebook|fone|perfume|caderno|bolsa)(?:\s|$)", key):
+        description = f"Compra de {description[:1].lower()}{description[1:]}"
+    elif re.match(r"^(?:na )?(?:shopee|amazon)(?:\s|$)", key):
+        description = f"Compra {'na ' if not key.startswith('na ') else ''}{description}"
+
+    return (description[:1].upper() + description[1:])[:180].rstrip()
 
 
 def ask_gemini(masked, key, model, *, has_draft=False):
