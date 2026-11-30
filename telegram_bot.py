@@ -24,13 +24,21 @@ logger = logging.getLogger(__name__)
 LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
 HELP = (
     "Oi! Pode falar comigo por aqui.\n\n"
-    "Para ver seus números, diga “me dá um resumo” ou “quanto gastei mês passado?”.\n"
+    "Para ver seus números, diga “me dá um resumo” ou “resumo de dezembro”.\n"
     "Para lançar uma despesa, diga “gastei R$ 45,90 no mercado ontem”.\n"
     "Se for parcelada: “comprei um celular por R$ 1.200 em 6x, vence 10/12”.\n"
     "Eu mostro a prévia antes de você decidir se quer confirmar."
 )
 GREETING = r"(?:oi+|ola|opa|e ai|bom dia|boa tarde|boa noite)"
 GREETING_ONLY = re.compile(fr"{GREETING}(?: (?:tudo bem|tudo bom|beleza|como vai))?")
+MONTH_NAMES = (
+    "janeiro", "fevereiro", "marco", "abril", "maio", "junho",
+    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+)
+MONTH_REFERENCE = re.compile(
+    r"(?:(?P<number>[0-9]{1,2}) */ *(?P<numeric_year>[0-9]{1,4})|"
+    rf"(?P<name>{'|'.join(MONTH_NAMES)})(?: (?:de )?(?P<named_year>[0-9]{{2,4}}))?)"
+)
 SUMMARY_REQUEST = re.compile(
     fr"(?:{GREETING} )?"
     r"(?:(?:me )?(?:da|de|manda|mande|mostra|mostre|traz|traga|quero(?: ver| saber)?|"
@@ -40,15 +48,16 @@ SUMMARY_REQUEST = re.compile(
     r"contas em aberto|contas a pagar|quanto (?:eu )?(?:gastei|ja paguei|paguei)|"
     r"quanto (?:me )?(?:sobra|sobrou)|quanto (?:ainda )?falta pagar|"
     r"o que (?:ainda )?falta pagar|o que tenho (?:para|pra|a) pagar|como estao (?:as|minhas) contas)"
-    r"(?: (?:(?P<previous>anterior|(?:do |no )?mes (?:anterior|passado))|"
-    r"(?:(?:do |no )?mes(?: atual)?|esse mes|este mes|neste mes|desse mes|deste mes)))?"
+    r"(?: (?P<period>anterior|(?:do |no )?mes(?: atual| anterior| passado| seguinte| que vem)?|"
+    r"(?:do |no )?proximo mes|esse mes|este mes|neste mes|desse mes|deste mes|"
+    rf"(?:(?:de|em|para|do mes de|no mes de|para o mes de) )?{MONTH_REFERENCE.pattern}))?"
     r"(?: por favor)?"
 )
 CLARIFICATIONS = {
     "amount": "Qual foi o valor? Reenvie a descrição e o valor em uma única mensagem.",
     "date": "Qual foi a data? Reenvie a despesa com a data no formato DD/MM/AAAA.",
     "one_expense": "Envie uma despesa por mensagem para conferir cada lançamento.",
-    "period": "Posso resumir o mês atual ou o anterior. Experimente “resumo do mês passado”.",
+    "period": "Qual mês você quer consultar? Pode dizer “resumo de dezembro” ou “resumo de 12/2026”.",
     "details": "Informe a descrição e o valor. Exemplo: “Gastei R$ 45,90 no mercado ontem”.",
 }
 DRAFT_RESULTS = {
@@ -99,10 +108,46 @@ def brl(amount):
     return f"R$ {digits}"
 
 
-def summary(user_id, today, *, previous=False):
-    month = today.replace(day=1)
-    if previous:
-        month = (month - timedelta(days=1)).replace(day=1)
+def summary_month(today, period=None):
+    current = today.replace(day=1)
+    if period is None:
+        return current
+    period = re.sub(r"^(?:do mes de|no mes de|para o mes de|do|no|de|em|para) ", "", period)
+    if period in {"anterior", "mes anterior", "mes passado"}:
+        return (current - timedelta(days=1)).replace(day=1)
+    if period in {"proximo mes", "mes seguinte", "mes que vem"}:
+        return (current + timedelta(days=32)).replace(day=1)
+
+    if period in {"mes", "mes atual", "esse mes", "este mes", "neste mes", "desse mes", "deste mes"}:
+        return current
+
+    reference = MONTH_REFERENCE.fullmatch(period)
+    if reference is None:
+        raise ValueError(CLARIFICATIONS["period"])
+    month_number = (
+        int(reference["number"]) if reference["number"]
+        else MONTH_NAMES.index(reference["name"]) + 1
+    )
+    if not 1 <= month_number <= 12:
+        raise ValueError("Qual mês você quer consultar? Use um número de 1 a 12 ou o nome do mês.")
+
+    year_text = reference["numeric_year"] or reference["named_year"]
+    year = current.year
+    if year_text:
+        if len(year_text) not in {2, 4}:
+            raise ValueError(
+                f"O ano ficou incompleto. Se você quis dizer {month_number:02d}/{current.year}, "
+                f"mande “resumo de {month_number:02d}/{current.year}”."
+            )
+        year = int(year_text)
+        if len(year_text) == 2:
+            year += 2000
+    if not 1900 <= year <= 2199:
+        raise ValueError("Qual é o ano? Digite os quatro dígitos, como em “resumo de 12/2026”.")
+    return date(year, month_number, 1)
+
+
+def summary(user_id, month):
     snapshot = repos.get_month_snapshot(user_id, month.month, month.year)
     zero = Decimal("0.00")
     total = sum((row["amount"] for row in snapshot["rows"]), zero)
@@ -193,17 +238,21 @@ def process_message(token, bot_id, telegram_id, message):
         reply(HELP)
         return
 
-    now = datetime.now(LOCAL_ZONE)
     if greeting:
-        reply(
-            f"Oi! Aqui está seu resumo do mês.\n\n{summary(user_id, now.date())}"
-            "\n\nSe quiser registrar algo, é só me dizer o que comprou e quanto gastou."
-        )
+        first_name = (message.get("from", {}).get("first_name") or "").strip()
+        salutation = f"Olá, {first_name}!" if first_name else "Olá!"
+        reply(f"{salutation} Como posso te ajudar hoje?")
         return
 
+    now = datetime.now(LOCAL_ZONE)
     request = SUMMARY_REQUEST.fullmatch(plain.removeprefix("/"))
     if request:
-        reply(summary(user_id, now.date(), previous=bool(request["previous"])))
+        try:
+            month = summary_month(now.date(), request["period"])
+        except ValueError as error:
+            reply(str(error))
+            return
+        reply(summary(user_id, month))
         return
     if lowered.startswith("/"):
         reply(HELP)
@@ -241,7 +290,8 @@ def process_message(token, bot_id, telegram_id, message):
     intent = result.get("intent")
     today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
     if intent == "summary" and result.get("period") in {"current", "previous"}:
-        reply(summary(user_id, today, previous=result["period"] == "previous"))
+        period = "mes anterior" if result["period"] == "previous" else None
+        reply(summary(user_id, summary_month(today, period)))
         return
     if intent in {"clarify", "summary"}:
         reason = result.get("missing", "period" if intent == "summary" else "details")
