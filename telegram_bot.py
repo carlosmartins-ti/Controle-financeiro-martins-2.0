@@ -157,6 +157,13 @@ MULTIPLE_EDIT_FIELDS = re.compile(
     r"(?:valor|categoria|vence|vencimento|parcelas?|data da compra)\b"
 )
 EDIT_PROMPT = "O que você quer corrigir nessa prévia? Pode dizer “nome para Tênis”, “valor 15” ou “vence dia 10”."
+CREATE_CATEGORY = re.compile(
+    r"(?:(?:eu\s+)?(?:quero|preciso)\s+)?(?:cadastrar|criar|adicionar|nova)"
+    r"\s+(?:uma\s+)?(?:nova\s+)?categoria(?:\s+nova)?"
+    r"(?:(?:\s*:\s*|\s+)(?:(?:chamada|com o nome|de nome)\s+)?(?P<name>\S.*))?",
+    re.IGNORECASE,
+)
+CATEGORY_NAME_PROMPT = "Qual é o nome da nova categoria?\nConta: "
 CATEGORY_PICK = re.compile(r"(?:escolher|trocar|mudar|ver) (?:a )?categorias?|categorias?")
 CATEGORY_LABEL = re.compile(r"(?:categoria|cartegoria)(?:\s*:\s*|\s+)(.+)", re.IGNORECASE)
 COPY_TIME_SUFFIX = re.compile(
@@ -441,11 +448,8 @@ def copied_expense_options(rows, due):
 
 def send_category_picker(token, chat_id, user_id, draft_id, page=0):
     categories = repos.list_categories(user_id)
-    if not categories:
-        telegram_api(token, "sendMessage", chat_id=chat_id, text="Sua conta ainda não tem categorias cadastradas.")
-        return
     size = 8
-    last_page = (len(categories) - 1) // size
+    last_page = max(0, (len(categories) - 1) // size)
     page = min(page, last_page)
     keyboard = [[{
         "text": category["name"][:55], "callback_data": f"cat:{draft_id}:{category['id']}",
@@ -457,10 +461,22 @@ def send_category_picker(token, chat_id, user_id, draft_id, page=0):
         navigation.append({"text": "Mais categorias", "callback_data": f"cats:{draft_id}:{page + 1}"})
     if navigation:
         keyboard.append(navigation)
+    keyboard.append([{"text": "Nova categoria", "callback_data": "category:new"}])
+    text = (
+        f"Escolha uma categoria ({page + 1}/{last_page + 1})."
+        if categories else "Sua conta ainda não tem categorias. Você pode cadastrar a primeira."
+    )
+    telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": keyboard})
+
+
+def ask_category_name(token, chat_id, user_id):
+    username = telegram_store.linked_username(user_id, chat_id) if user_id is not None else None
+    if not username:
+        telegram_api(token, "sendMessage", chat_id=chat_id, text="Diga “oi” para vincular sua conta primeiro.")
+        return
     telegram_api(
-        token, "sendMessage", chat_id=chat_id,
-        text=f"Escolha uma categoria ({page + 1}/{last_page + 1}).",
-        reply_markup={"inline_keyboard": keyboard},
+        token, "sendMessage", chat_id=chat_id, text=f"{CATEGORY_NAME_PROMPT}{username}",
+        reply_markup={"force_reply": True, "input_field_placeholder": "Ex.: Pet, Farmácia ou Cartão Inter"},
     )
 
 
@@ -673,6 +689,46 @@ def process_message(token, bot_id, telegram_id, message):
     draft = telegram_store.find_draft(user_id, telegram_id, bot_id, message_id)
     if draft is not None:
         send_draft(token, telegram_id, draft)
+        return
+
+    category_request = CREATE_CATEGORY.fullmatch(content)
+    replied_to = message.get("reply_to_message") or {}
+    prompt = replied_to.get("text", "")
+    expected_username = (
+        prompt.removeprefix(CATEGORY_NAME_PROMPT)
+        if (replied_to.get("from") or {}).get("id") == bot_id and prompt.startswith(CATEGORY_NAME_PROMPT)
+        else None
+    )
+    if category_request or expected_username is not None:
+        provided = category_request["name"] if category_request else content
+        if provided is None:
+            ask_category_name(token, telegram_id, user_id)
+            return
+        if telegram_ai.normalize(provided).strip() in {"cancelar", "cancela", "desistir"}:
+            reply("Tudo bem, deixei o cadastro para depois.")
+            return
+        name = " ".join(provided.strip().strip('“”"').split())
+        if not 1 <= len(name) <= 80 or not any(char.isalpha() for char in name):
+            reply("Use um nome com letras e até 80 caracteres. Pode enviar, por exemplo, “cadastrar categoria Pet”.")
+            return
+        category, created = telegram_store.create_linked_category(
+            user_id, telegram_id, name, expected_username=expected_username,
+        )
+        if category is None:
+            reply("Esse cadastro ficou fora da sua conta atual. Diga “cadastrar categoria” para começar de novo.")
+            return
+        text = (
+            f"Categoria “{category['name']}” cadastrada."
+            if created else f"A categoria “{category['name']}” já está cadastrada na sua conta."
+        )
+        previous = telegram_store.latest_draft(user_id, telegram_id, bot_id, message_id)
+        if previous:
+            keyboard = {"inline_keyboard": [[{
+                "text": "Usar nesta despesa", "callback_data": f"cat:{previous['id']}:{category['id']}",
+            }]]}
+            reply(text, reply_markup=keyboard)
+        else:
+            reply(text)
         return
 
     selection = COPIED_EXPENSE.fullmatch(content)
@@ -918,6 +974,11 @@ def process_update(token, update):
         return
 
     data = callback.get("data") or ""
+    if data == "category:new":
+        user_id = telegram_store.linked_user(telegram_id)
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        ask_category_name(token, telegram_id, user_id)
+        return
     account_request = ACCOUNT_PROMPT_ACTION.fullmatch(data)
     account_confirm = ACCOUNT_CONFIRM_ACTION.fullmatch(data)
     if account_request or account_confirm or data == "account:stay":

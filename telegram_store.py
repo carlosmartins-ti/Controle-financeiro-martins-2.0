@@ -83,6 +83,63 @@ def sign_out(user_id, telegram_id, bot_id, version):
         return True
 
 
+def linked_username(user_id, telegram_id):
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT username FROM users
+            WHERE id = %s AND telegram_id = %s AND telegram_verified_at IS NOT NULL
+              AND NOT COALESCE(is_superuser, FALSE)
+            """,
+            (user_id, telegram_id),
+        )
+        row = cur.fetchone()
+        return row["username"] if row else None
+
+
+def create_linked_category(user_id, telegram_id, name, *, expected_username=None):
+    with transaction() as cur:
+        cur.execute(
+            """
+            SELECT username FROM users
+            WHERE id = %s AND telegram_id = %s AND telegram_verified_at IS NOT NULL
+              AND NOT COALESCE(is_superuser, FALSE)
+            FOR UPDATE
+            """,
+            (user_id, telegram_id),
+        )
+        linked = cur.fetchone()
+        if not linked or (expected_username is not None and linked["username"] != expected_username):
+            return None, False
+
+        cur.execute(
+            """
+            SELECT id, name FROM categories WHERE user_id = %s AND LOWER(name) = LOWER(%s)
+            ORDER BY id LIMIT 1
+            """,
+            (user_id, name),
+        )
+        existing = cur.fetchone()
+        if existing:
+            return existing, False
+
+        cur.execute(
+            """
+            INSERT INTO categories (user_id, name, created_at)
+            VALUES (%s, %s, NOW())
+            ON CONFLICT (user_id, name) DO NOTHING
+            RETURNING id, name
+            """,
+            (user_id, name),
+        )
+        created = cur.fetchone()
+        if created:
+            return created, True
+
+        cur.execute("SELECT id, name FROM categories WHERE user_id = %s AND name = %s", (user_id, name))
+        return cur.fetchone(), False
+
+
 def find_draft(user_id, telegram_id, bot_id, message_id):
     with transaction() as cur:
         cur.execute(
