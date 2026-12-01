@@ -20,6 +20,7 @@ import repos
 import telegram_ai
 import telegram_link
 import telegram_payments
+import telegram_reports
 import telegram_store
 from telegram_visual import format_message
 
@@ -205,8 +206,14 @@ LINK_GUIDANCE = (
 )
 MENU_ACTION = re.compile(r"menu:(summary|create):([0-9]{4})(0[1-9]|1[0-2])")
 EXPENSE_PANEL_ACTION = re.compile(
-    r"(expenses|expensepage|expensepdf|expensepending|expensepay|expensepayname):([0-9]{4})(0[1-9]|1[0-2])"
+    r"(expenses|expensepage|expensepdf|expensependingpdf|expensepending|expensepay|expensepayname):([0-9]{4})(0[1-9]|1[0-2])"
     r"(?::([0-9]{1,8}))?(?::([cx])([0-9]{1,10}))?"
+)
+CONTEXT_PDF = re.compile(
+    r"\b(?:dess[aeo]s?|diss[oa]|mesm[oa]s?|acima|(?:relatorio|resumo|lista|consulta) anterior|ultim[oa] (?:relatorio|resumo|lista|consulta))\b"
+)
+REPORT_PDF_BUTTON = re.compile(
+    r"(expensepdf|expensependingpdf):([0-9]{4})(0[1-9]|1[0-2])(?::([cx])([0-9]{1,10}))?"
 )
 EXPENSE_LINE_SEPARATOR = r"[·•|]"
 COPIED_EXPENSE = re.compile(
@@ -671,12 +678,23 @@ def send_bulk_payment_confirmation(token, chat_id, user_id, month, category):
     telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": buttons})
 
 
-def send_expenses_pdf(token, chat_id, user_id, month, *, category=None, excluded=None):
+def report_pdf_keyboard(month, *, category=None, excluded=None, pending_only=False, keyboard=None):
+    action = "expensependingpdf" if pending_only else "expensepdf"
+    data = f"{action}:{month:%Y%m}{report_category_suffix(category, excluded)}"
+    rows = (keyboard or {}).get("inline_keyboard", [])
+    if not any(button.get("callback_data") == data for row in rows for button in row):
+        rows = [*rows, [{"text": "Baixar PDF", "callback_data": data}]]
+    return {"inline_keyboard": rows}
+
+
+def send_expenses_pdf(token, chat_id, user_id, month, *, category=None, excluded=None, pending_only=False):
     from export_utils import export_pdf_bytes
 
     rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
     qualifier = report_category_label(category, excluded)
     rows = report_rows(rows, category, excluded)
+    if pending_only:
+        rows = [row for row in rows if not row["paid"]]
     if not rows:
         telegram_api(token, "sendMessage", chat_id=chat_id, text=f"Nenhuma despesa em {month:%m/%Y}{qualifier}.")
         send_main_menu(token, chat_id, compact=True)
@@ -692,12 +710,14 @@ def send_expenses_pdf(token, chat_id, user_id, month, *, category=None, excluded
         }
         for row in rows
     ]
-    pdf = export_pdf_bytes(records, escape(f"Despesas - {month:%m/%Y}{qualifier}"))
+    title = "Despesas em aberto" if pending_only else "Despesas"
+    pdf = export_pdf_bytes(records, escape(f"{title} - {month:%m/%Y}{qualifier}"))
     boundary = secrets.token_hex(24)
     suffix = f"_categoria_{category['id']}" if category else ""
     if excluded:
         suffix = f"_sem_categoria_{excluded['id']}"
-    filename = f"despesas_{month:%Y-%m}{suffix}.pdf"
+    prefix_name = "despesas_em_aberto" if pending_only else "despesas"
+    filename = f"{prefix_name}_{month:%Y-%m}{suffix}.pdf"
     prefix = (
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n"
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\n"
@@ -1102,12 +1122,23 @@ def show_edit_selection(token, chat_id, user_id, draft, *, choose_category=False
         send_draft(token, chat_id, draft)
 
 
-def process_message(token, bot_id, telegram_id, message):
+def process_message(token, bot_id, telegram_id, message, *, update_id=None):
     def reply(text, **options):
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, **options)
 
     def reply_with_menu(text, **options):
         reply(text, **options)
+        send_main_menu(token, telegram_id, compact=True)
+
+    def reply_report(text, month, *, category=None, excluded=None, pending_only=False, keyboard=None):
+        buttons = report_pdf_keyboard(
+            month, category=category, excluded=excluded, pending_only=pending_only, keyboard=keyboard,
+        )
+        reply(text, reply_markup=buttons)
+        telegram_reports.remember(
+            bot_id, telegram_id, user_id, update_id, month, category=category, excluded=excluded,
+            pending_only=pending_only,
+        )
         send_main_menu(token, telegram_id, compact=True)
 
     def reply_period(today, period=None, *, intent="summary"):
@@ -1117,18 +1148,18 @@ def process_message(token, bot_id, telegram_id, message):
             reply(str(error))
             return
         if intent == "summary":
-            reply_with_menu(summary(user_id, month))
+            reply_report(summary(user_id, month), month)
             return
         if intent == "expense_pdf":
             send_expenses_pdf(token, telegram_id, user_id, month)
             return
         page = 0 if intent == "edit_expenses" else None
         text, keyboard = expense_panel(user_id, month, page=page)
-        reply_with_menu(text, reply_markup=keyboard)
+        reply_report(text, month, keyboard=keyboard)
 
     def reply_pending(month, *, category=None, total_only=False):
         text, buttons = pending_panel(user_id, month, category=category, total_only=total_only)
-        reply_with_menu(text, reply_markup=buttons)
+        reply_report(text, month, category=category, pending_only=True, keyboard=buttons)
 
     def reply_lookup(term, today, period=None):
         if not 1 <= len(term) <= 80 or not any(char.isalnum() for char in term):
@@ -1310,12 +1341,50 @@ def process_message(token, bot_id, telegram_id, message):
             categories = repos.list_categories(user_id)
         return categories
 
+    def reply_context_pdf():
+        context = None
+        if replied_to_bot:
+            keys = (replied_to.get("reply_markup") or {}).get("inline_keyboard", [])
+            for row in keys:
+                for button in row:
+                    if match := REPORT_PDF_BUTTON.fullmatch(button.get("callback_data") or ""):
+                        action, year, month_number, mode, raw_id = match.groups()
+                        if 1900 <= int(year) <= 2199:
+                            context = {
+                                "period": date(int(year), int(month_number), 1),
+                                "filter_mode": mode, "category_id": int(raw_id) if raw_id else None,
+                                "pending_only": action == "expensependingpdf",
+                            }
+                            break
+                if context is not None:
+                    break
+        if context is None:
+            context = telegram_reports.latest(bot_id, telegram_id, user_id, update_id)
+        if context is None:
+            reply("De qual relatório você quer o PDF? Pode pedir “PDF de dezembro” ou responder ao relatório com “PDF desse resumo”.")
+            return
+        category = None
+        if context["category_id"] is not None:
+            category = next((row for row in report_categories() if row["id"] == context["category_id"]), None)
+            if category is None:
+                reply("A categoria do relatório anterior não está disponível. Peça o PDF indicando o mês e a categoria.")
+                return
+        excluded = category if context["filter_mode"] == "x" else None
+        send_expenses_pdf(
+            token, telegram_id, user_id, context["period"], category=None if excluded else category,
+            excluded=excluded, pending_only=context["pending_only"],
+        )
+
+    if not field_prompt and re.search(r"\bpdf\b", plain) and CONTEXT_PDF.search(plain):
+        reply_context_pdf()
+        return
+
     def send_excluded_report(month, name, intent, *, total_only=False):
         excluded = category_for_change(user_id, name, categories=report_categories())
         if excluded is None:
             reply("Qual cartão ou categoria quer deixar fora? Diga o nome cadastrado no app.")
         elif intent == "summary":
-            reply_with_menu(summary(user_id, month, excluded=excluded))
+            reply_report(summary(user_id, month, excluded=excluded), month, excluded=excluded)
         elif intent == "expense_pdf":
             send_expenses_pdf(token, telegram_id, user_id, month, excluded=excluded)
         else:
@@ -1323,7 +1392,7 @@ def process_message(token, bot_id, telegram_id, message):
                 text, buttons = pending_panel(user_id, month, excluded=excluded, total_only=total_only)
             else:
                 text, buttons = expense_panel(user_id, month, excluded=excluded)
-            reply_with_menu(text, reply_markup=buttons)
+            reply_report(text, month, excluded=excluded, pending_only=intent == "pending_expenses", keyboard=buttons)
 
     def reply_local_exclusion():
         leading = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
@@ -1447,7 +1516,7 @@ def process_message(token, bot_id, telegram_id, message):
             else:
                 page = 0 if topic in {"despesas", "todas as despesas"} else None
                 text, buttons = expense_panel(user_id, month, page=page, category=category)
-                reply_with_menu(text, reply_markup=buttons)
+                reply_report(text, month, category=category, keyboard=buttons)
             return True
         if category_only:
             return False
@@ -1874,11 +1943,11 @@ def process_message(token, bot_id, telegram_id, message):
         elif intent == "expense_pdf":
             send_expenses_pdf(token, telegram_id, user_id, month, category=category)
         elif intent == "summary" and category is None:
-            reply_with_menu(summary(user_id, month))
+            reply_report(summary(user_id, month), month)
         else:
             page = 0 if intent == "edit_expenses" else None
             text, buttons = expense_panel(user_id, month, page=page, category=category)
-            reply_with_menu(text, reply_markup=buttons)
+            reply_report(text, month, category=category, keyboard=buttons)
         return
     if intent == "search_expenses":
         if reply_local_query(category_only=True):
@@ -1972,7 +2041,7 @@ def process_update(token, update):
 
     bot_id = int(token.partition(":")[0])
     if not callback:
-        process_message(token, bot_id, telegram_id, message)
+        process_message(token, bot_id, telegram_id, message, update_id=update.get("update_id"))
         return
 
     data = callback.get("data") or ""
@@ -2080,8 +2149,10 @@ def process_update(token, update):
             return
         period = date(int(year), int(month), 1)
         text = CREATE_HELP if action == "create" else summary(user_id, period)
-        telegram_api(token, "sendMessage", chat_id=telegram_id, text=text)
+        buttons = report_pdf_keyboard(period) if action == "summary" else None
+        telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, reply_markup=buttons)
         if action == "summary":
+            telegram_reports.remember(bot_id, telegram_id, user_id, update.get("update_id"), period)
             send_main_menu(token, telegram_id, compact=True)
         return
 
@@ -2093,7 +2164,7 @@ def process_update(token, update):
             telegram_api(token, "sendMessage", chat_id=telegram_id, text="Diga “oi” para vincular sua conta primeiro.")
             return
         action, year, month, page_text, filter_mode, category_id = panel_action.groups()
-        if filter_mode == "x" and action not in {"expenses", "expensepage", "expensepdf", "expensepending"}:
+        if filter_mode == "x" and action not in {"expenses", "expensepage", "expensepdf", "expensepending", "expensependingpdf"}:
             return
         if not 1900 <= int(year) <= 2199:
             return
@@ -2110,8 +2181,11 @@ def process_update(token, update):
         excluded = category if filter_mode == "x" else None
         if excluded is not None:
             category = None
-        if action == "expensepdf":
-            send_expenses_pdf(token, telegram_id, user_id, period, category=category, excluded=excluded)
+        if action in {"expensepdf", "expensependingpdf"}:
+            send_expenses_pdf(
+                token, telegram_id, user_id, period, category=category, excluded=excluded,
+                pending_only=action == "expensependingpdf",
+            )
             return
         if action in {"expensepending", "expensepay"}:
             text, keyboard = pending_panel(
@@ -2120,10 +2194,19 @@ def process_update(token, update):
         else:
             page = int(page_text or "0") if action == "expensepage" else None
             text, keyboard = expense_panel(user_id, period, page=page, category=category, excluded=excluded)
+        if action != "expensepay":
+            keyboard = report_pdf_keyboard(
+                period, category=category, excluded=excluded, pending_only=action == "expensepending", keyboard=keyboard,
+            )
         telegram_api(
             token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
             text=text, reply_markup=keyboard,
         )
+        if action != "expensepay":
+            telegram_reports.remember(
+                bot_id, telegram_id, user_id, update.get("update_id"), period, category=category, excluded=excluded,
+                pending_only=action == "expensepending",
+            )
         if action == "expenses":
             send_main_menu(token, telegram_id, compact=True)
         return
