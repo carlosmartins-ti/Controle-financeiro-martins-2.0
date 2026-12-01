@@ -129,7 +129,8 @@ MENU_ACTION = re.compile(r"menu:(summary|create):([0-9]{4})(0[1-9]|1[0-2])")
 EXPENSE_PANEL_ACTION = re.compile(r"(expenses|expensepage|expensepdf):([0-9]{4})(0[1-9]|1[0-2])(?::([0-9]{1,8}))?")
 EXPENSE_LINE_SEPARATOR = r"[·•|]"
 COPIED_EXPENSE = re.compile(
-    r"(?:(?:(?:eu\s+)?(?:quero|preciso)\s+)?(?:editar|alterar|corrigir|mudar)\s+)?"
+    r"(?:(?:(?:eu\s+)?(?:quero|preciso)\s+)?(?:editar|alterar|corrigir|mudar|trocar)\s+"
+    r"(?:(?P<category_action>(?:a\s+)?categoria)\s+(?:(?:dessa|desta|desse|deste|da|do|de)\s+)?)?)?"
     r"(?:(?:essa|esta|esse|este)(?:\s+(?:despesa|lancamento|lançamento|aqui))?"
     r"|(?:a\s+)?despesa)?[ :\t]*"
     r"(?P<due>[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{4})?)"
@@ -346,6 +347,14 @@ def account_prompt(user_id, telegram_id, action):
     ]]}
 
 
+def expense_listing_line(row):
+    description = " ".join(row["description"].split())[:160]
+    category = " ".join((row["category"] or "Sem categoria").split())[:80]
+    due = row["due_date"]
+    status = "Pago" if row["paid"] else "Em aberto"
+    return f"{due:%d/%m/%Y} · {description} · {brl(row['amount'])}\n{category} · {status}"
+
+
 def expense_panel(user_id, month, *, page=None):
     rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
     heading = f"Despesas de {month:%m/%Y}"
@@ -372,9 +381,8 @@ def expense_panel(user_id, month, *, page=None):
     lines = []
     for row in rows[start:start + page_size]:
         description = " ".join(row["description"].split())
-        status = "Pago" if row["paid"] else "Em aberto"
         due = row["due_date"]
-        lines.append(f"{due:%d/%m/%Y} · {description[:160]} · {brl(row['amount'])}\n{status}")
+        lines.append(expense_listing_line(row))
         keyboard.append([{
             "text": f"{due:%d/%m} · {description[:32]} · {brl(row['amount'])}",
             "callback_data": f"edit:{row['id']}",
@@ -480,8 +488,7 @@ def expense_lookup_panel(user_id, term, month):
     for row in rows:
         title = " ".join(row["description"].split())
         due = row["due_date"]
-        status = "Pago" if row["paid"] else "Em aberto"
-        lines.append(f"{due:%d/%m/%Y} · {title[:145]} · {brl(row['amount'])}\n{status}")
+        lines.append(expense_listing_line(row))
         buttons.append([{
             "text": f"{due:%d/%m} · {title[:32]} · {brl(row['amount'])}",
             "callback_data": f"edit:{row['id']}",
@@ -489,8 +496,9 @@ def expense_lookup_panel(user_id, term, month):
     return heading + "\n\n" + "\n\n".join(lines), {"inline_keyboard": buttons}
 
 
-def copied_expense_options(rows, due):
+def copied_expense_options(rows, due, *, choose_category=False):
     buttons = []
+    action = "editcat" if choose_category else "edit"
     for row in rows[:7]:
         category = " ".join((row["category"] or "Sem categoria").split())[:27]
         state = "Pago" if row["paid"] else "Em aberto"
@@ -498,7 +506,7 @@ def copied_expense_options(rows, due):
         purchase_hint = f" · Compra {purchase:%d/%m}" if purchase else ""
         buttons.append([{
             "text": f"{category} · {state}{purchase_hint} · #{row['id']}",
-            "callback_data": f"edit:{row['id']}",
+            "callback_data": f"{action}:{row['id']}",
         }])
     if len(rows) > len(buttons):
         buttons.append([{"text": "Ver todas do mês", "callback_data": f"expensepage:{due:%Y%m}:0"}])
@@ -520,7 +528,10 @@ def send_category_picker(token, chat_id, user_id, draft_id, page=0):
         navigation.append({"text": "Mais categorias", "callback_data": f"cats:{draft_id}:{page + 1}"})
     if navigation:
         keyboard.append(navigation)
-    keyboard.append([{"text": "Nova categoria", "callback_data": "category:new"}])
+    keyboard.append([
+        {"text": "Nova categoria", "callback_data": "category:new"},
+        {"text": "Cancelar", "callback_data": f"cancel:{draft_id}"},
+    ])
     text = (
         f"Escolha uma categoria ({page + 1}/{last_page + 1})."
         if categories else "Sua conta ainda não tem categorias. Você pode cadastrar a primeira."
@@ -645,6 +656,13 @@ def send_draft(token, chat_id, draft):
     )
 
 
+def show_edit_selection(token, chat_id, user_id, draft, *, choose_category=False):
+    if choose_category and draft["status"] == "pending":
+        send_category_picker(token, chat_id, user_id, draft["id"])
+    else:
+        send_draft(token, chat_id, draft)
+
+
 def process_message(token, bot_id, telegram_id, message):
     def reply(text, **options):
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, **options)
@@ -753,7 +771,8 @@ def process_message(token, bot_id, telegram_id, message):
     if lowered.startswith("/"):
         reply(HELP, reply_markup=keyboard)
         return
-    if len(content) > 300:
+    selection = COPIED_EXPENSE.fullmatch(content) if len(content) <= 450 else None
+    if len(content) > 300 and selection is None:
         reply("Envie uma despesa por vez em até 300 caracteres.")
         return
 
@@ -762,9 +781,10 @@ def process_message(token, bot_id, telegram_id, message):
         return
     if not 0 <= now.timestamp() - timestamp <= 24 * 60 * 60:
         return
+    choose_category = bool(selection and selection["category_action"])
     draft = telegram_store.find_draft(user_id, telegram_id, bot_id, message_id)
     if draft is not None:
-        send_draft(token, telegram_id, draft)
+        show_edit_selection(token, telegram_id, user_id, draft, choose_category=choose_category)
         return
 
     category_request = CREATE_CATEGORY.fullmatch(content)
@@ -807,7 +827,6 @@ def process_message(token, bot_id, telegram_id, message):
             reply(text)
         return
 
-    selection = COPIED_EXPENSE.fullmatch(content)
     if selection:
         if COPIED_EXTRA_LINE.search(selection["suffix"]):
             reply("Você colou mais de um lançamento. Cole só a despesa que quer editar ou toque no botão dela.")
@@ -822,11 +841,11 @@ def process_message(token, bot_id, telegram_id, message):
                 user_id, telegram_id, bot_id, message_id, rows[0]["id"], from_message=True,
             )
             if edit_draft:
-                send_draft(token, telegram_id, edit_draft)
+                show_edit_selection(token, telegram_id, user_id, edit_draft, choose_category=choose_category)
                 return
         if len(rows) > 1:
             reply("Encontrei mais de uma despesa com esses dados. Qual delas você quer editar?",
-                  reply_markup=copied_expense_options(rows, due))
+                  reply_markup=copied_expense_options(rows, due, choose_category=choose_category))
             return
         reply("Não encontrei essa despesa. Ela pode ter mudado. Abra a lista atualizada do mês.",
               reply_markup={"inline_keyboard": [[{
@@ -1175,14 +1194,14 @@ def process_update(token, update):
             telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa prévia foi alterada ou expirou.")
         return
 
-    match = re.fullmatch(r"(save|cancel|edit):([0-9]{1,10})", callback.get("data") or "")
+    match = re.fullmatch(r"(save|cancel|edit|editcat):([0-9]{1,10})", callback.get("data") or "")
     user_id = telegram_store.linked_user(telegram_id)
     if not match or user_id is None:
         telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
         return
 
     action, raw_id = match.groups()
-    if action == "edit":
+    if action in {"edit", "editcat"}:
         update_id = update.get("update_id")
         if type(update_id) is not int or update_id <= 0:
             return
@@ -1191,7 +1210,7 @@ def process_update(token, update):
         )
         telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
         if draft:
-            send_draft(token, telegram_id, draft)
+            show_edit_selection(token, telegram_id, user_id, draft, choose_category=action == "editcat")
         else:
             telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa despesa não foi encontrada.")
         return
