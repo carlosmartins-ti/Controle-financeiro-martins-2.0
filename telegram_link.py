@@ -31,11 +31,16 @@ def code_hash(challenge, code):
     return hmac.digest(key, f"{challenge}:{code}".encode(), "sha256").hex()
 
 
-def issue_link(bot_id, telegram_id, *, renew=False):
+def app_base_url():
     base = os.getenv("TELEGRAM_APP_URL", DEFAULT_APP_URL).strip().rstrip("/")
     parts = urlsplit(base)
     if parts.scheme != "https" or not parts.hostname or parts.path or parts.query or parts.fragment:
-        base = DEFAULT_APP_URL
+        return DEFAULT_APP_URL
+    return base
+
+
+def issue_link(bot_id, telegram_id, *, renew=False):
+    base = app_base_url()
     token = secrets.token_urlsafe(24)
     with transaction() as cur:
         cur.execute("DELETE FROM telegram_link_challenges WHERE expires_at < NOW() - INTERVAL '1 day'")

@@ -298,7 +298,7 @@ def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
             (user_id, telegram_id),
         )
         if cur.fetchone() is None:
-            return "expired"
+            return "expired", None
         cur.execute(
             """
             SELECT expense, status, created_at + %s <= NOW() AS expired
@@ -310,27 +310,31 @@ def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
         )
         draft = cur.fetchone()
         if not draft:
-            return "expired"
+            return "expired", None
         if draft["status"] != "pending":
-            return f'already_{draft["status"]}'
+            return f'already_{draft["status"]}', None
         if draft["expired"]:
-            return "expired"
+            return "expired", None
 
         status = "cancelled"
+        receipt = None
         if confirm:
             expense = draft["expense"]
             category_id = expense["category_id"]
+            category_name = "Sem categoria"
             if category_id is not None:
                 cur.execute(
-                    "SELECT id FROM categories WHERE user_id = %s AND id = %s FOR SHARE",
+                    "SELECT name FROM categories WHERE user_id = %s AND id = %s FOR SHARE",
                     (user_id, category_id),
                 )
-                if cur.fetchone() is None:
-                    return "missing_category"
+                category = cur.fetchone()
+                if category is None:
+                    return "missing_category", None
+                category_name = category["name"]
 
             if expense.get("payment_id"):
                 if not expense.get("edit_changed"):
-                    return "no_edit"
+                    return "no_edit", None
                 cur.execute(
                     """
                     UPDATE payments AS p
@@ -338,7 +342,7 @@ def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
                         category_id = %s, month = EXTRACT(MONTH FROM %s::date)::integer,
                         year = EXTRACT(YEAR FROM %s::date)::integer
                     WHERE id = %s AND user_id = %s AND md5(to_jsonb(p)::text) = %s
-                    RETURNING id
+                    RETURNING p.id, p.description, p.due_date, p.amount, p.installments
                     """,
                     (
                         expense["description"], Decimal(expense["amount"]), expense["purchase_date"],
@@ -346,8 +350,10 @@ def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
                         expense["payment_id"], user_id, expense["payment_version"],
                     ),
                 )
-                if cur.fetchone() is None:
-                    return "stale_payment"
+                updated = cur.fetchone()
+                if updated is None:
+                    return "stale_payment", None
+                receipt = {**updated, "category": category_name}
             else:
                 installments = expense["installments"]
                 insert_payment_installments(
@@ -361,4 +367,4 @@ def resolve_draft(user_id, telegram_id, bot_id, draft_id, *, confirm):
             "UPDATE telegram_drafts SET status = %s, expense = NULL WHERE id = %s",
             (status, draft_id),
         )
-        return "updated" if status == "saved" and expense.get("payment_id") else status
+        return ("updated" if receipt else status), receipt

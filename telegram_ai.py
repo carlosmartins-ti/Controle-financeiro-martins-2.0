@@ -88,6 +88,7 @@ VOCABULARY = set("""
     busca buscar procure procurar nome dever deve deveria como opcoes opcao ajuda menu consigo fazer funciona voce ola oi
     consegue pode podemos mostrar serve obrigado obrigada valeu agradeco conversar
     sair deslogar desconectar usuario logout entrar outra conta
+    ponto virgula traco hifen letra caractere trecho final inicio substituir substitui somente apenas
 """.split())
 FIELDS = {
     "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "search_expenses", "revise",
@@ -133,6 +134,10 @@ expense, ainda que exista uma prévia aberta. Use clarify apenas quando faltar i
 para o pedido que a pessoa fez.
 Em revise, devolva SOMENTE os campos efetivamente solicitados, sem sugerir mais mudanças.
 “Nome da despesa, deve ser X” é revise e só altera description_tokens, preenchidos com X.
+“Valor X e vence dia Y” pede as duas mudanças na mesma prévia. Não misture o valor com o dia.
+“Comprei ontem” em resposta à prévia corrige purchase_date; “vence amanhã” corrige due_date.
+Se uma correção textual parcial não puder ser representada pelos campos disponíveis,
+use clarify com missing details. Não transforme a instrução em nome da despesa.
 category_tokens são os índices do nome completo da categoria mencionada (inclusive
 PALAVRA para nomes de bancos ou categorias próprias); não devolva dados da prévia.
 Para mudar para à vista, use single_payment true. Uma anotação de compra completa
@@ -350,14 +355,25 @@ def extract_date(reference, tokens, today, *, future=False):
 
 
 def quick_expense(message, today):
-    """Lê anotações com o valor primeiro e datas com rótulos."""
-    match = QUICK_EXPENSE.fullmatch(message)
+    """Lê anotações simples com valor explícito, item e datas rotuladas."""
+    marked = list(MARKED_MONEY.finditer(message))
+    if len(marked) == 1:
+        amount = marked[0]
+        before = NAME_PREFIX.sub("", message[:amount.start()]).strip(" ,:;.-")
+        before = re.sub(r"\s+(?:no valor de|por)$", "", before, flags=re.IGNORECASE)
+        # Uma descrição antes do valor pode ser movida para o formato já interpretado.
+        if before and re.fullmatch(r"[\wÀ-ÿ -]+", before) and not re.search(
+            r"\d|\b(?:cartao|categoria|quanto|editar|mudar|corrigir|trocar|venc|vence|vencimento|recebi|salario|reembolso|estorno|renda|saldo|resumo|apaga|apagar|remove|remover|cancela|cancelar|exclui|excluir|deleta|deletar|desconto|baixar|buscar|ver|listar|valor)\b",
+            normalize(before),
+        ):
+            message = f"{amount[0]} {before}{message[amount.end():]}".strip()
+    match = QUICK_EXPENSE.fullmatch(NAME_PREFIX.sub("", message))
     if not match:
         return None
     details = match["details"] or ""
     fields = list(DATE_FIELD.finditer(details))
     description = details[:fields[0].start()] if fields else details
-    description = description.strip(" ,;.")
+    description = re.sub(r"\s+(?:no|na|pelo|pela|com|via)$", "", description.strip(" ,;."), flags=re.IGNORECASE)
     if fields:
         remainder = DATE_FIELD.sub("", details[fields[0].start():]).strip(" ,;.")
         if remainder:
