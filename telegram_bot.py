@@ -225,9 +225,23 @@ SIMPLE_NAME_CHANGE = re.compile(
     rf"{SIMPLE_CHANGE_PREFIX}(?:o\s+|a\s+)?"
     r"(?:nome(?:\s+(?:da despesa|do lan[cç]amento|da compra))?|descri[cç][aã]o)"
     r"(?:\s*[:,=]\s*|\s+)"
-    r"(?:(?:deve(?:r)? ser|deveria ser|tem que ser|fica(?: como)?|(?:mudar|alterar|trocar) para|é|e|para|pra)\s+)?"
+    r"(?:(?:deve(?:r)? ser|deveria ser|tem que ser|fica(?: como)?|(?:mudar|alterar|trocar) para|é|e|para|pra|por)\s+)?"
     r"(?P<name>\S.*)",
     re.IGNORECASE,
+)
+NAME_FROM_TO = re.compile(
+    r"(?:est[aá]|t[aá]|ficou) como (?P<old>.+?)[,;]\s*(?:eu\s+)?quero\s+(?:como\s+)?(?P<name>.+)",
+    re.IGNORECASE,
+)
+DRAFT_FIELDS = {
+    "name": ("Nome", "Digite o novo nome como deve aparecer. Ex.: Bar da LU"),
+    "amount": ("Valor", "Digite o novo valor total. Ex.: 47,74"),
+    "purchase": ("Data da compra", "Digite a data da compra. Ex.: 28/11/2026"),
+    "due": ("Vencimento", "Digite o vencimento. Ex.: 07/01/2027"),
+    "installments": ("Parcelas", "Digite a quantidade de parcelas. Para à vista, digite 1."),
+}
+DRAFT_FIELD_PROMPT = re.compile(
+    r"^✏️ Alterar (?P<label>Nome|Valor|Data da compra|Vencimento|Parcelas) · prévia #(?P<id>[0-9]{1,10})\n"
 )
 EDIT_FIELD_SEPARATOR = re.compile(
     rf"(?:\s*[,;\n]\s*(?:(?:e|tamb[eé]m)\s+)?|\s+e\s+)"
@@ -877,6 +891,42 @@ def set_expense_category(expense, category):
         expense.pop("apply_group_category", None)
 
 
+def send_field_prompt(token, chat_id, draft_id, field, *, error=None):
+    label, instructions = DRAFT_FIELDS[field]
+    text = f"✏️ Alterar {label} · prévia #{draft_id}\n{instructions}"
+    if error:
+        text = f"{text}\n\n{error}"
+    telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"force_reply": True})
+
+
+def edit_selected_field(expense, field, value, today):
+    if field in {"purchase", "due"}:
+        label = "data da compra" if field == "purchase" else "vencimento"
+        key = "purchase_date" if field == "purchase" else "due_date"
+        dates = telegram_ai.expense_date_fields(f"{label} {value}")
+        if dates.get(key) != value:
+            raise ValueError("Informe a data completa no formato DD/MM/AAAA.")
+        current_purchase = date.fromisoformat(expense["purchase_date"]) if expense.get("purchase_date") else None
+        resolved = telegram_ai.resolve_expense_dates(dates, today, purchase_date=current_purchase)
+        return {**expense, key: resolved[key].isoformat()}
+
+    if field == "name":
+        if not value or len(value) > 180:
+            raise ValueError("Informe um nome com até 180 caracteres.")
+        return telegram_ai.revise_expense(expense, {"description_tokens": [1]}, [value], today)
+    if field == "amount":
+        match = SIMPLE_AMOUNT_CHANGE.fullmatch(f"valor total {value}")
+        if not match:
+            raise ValueError("Informe o valor total em reais. Ex.: 47,74")
+        return telegram_ai.revise_expense(
+            expense, {"amount_token": 1, "parcel_type": "total"}, [match["amount"]], today,
+        )
+    match = re.fullmatch(r"([0-9]{1,3})(?:\s*[xX])?", value)
+    if not match:
+        raise ValueError("Informe um número de parcelas entre 1 e 120.")
+    return telegram_ai.revise_expense(expense, {"installments_token": 1}, [match[1]], today)
+
+
 def send_draft(token, chat_id, draft):
     if draft is None:
         return
@@ -914,6 +964,14 @@ def send_draft(token, chat_id, draft):
     buttons = [{"text": "Cancelar", "callback_data": f"cancel:{draft['id']}"}]
     if not editing or expense.get("edit_changed"):
         buttons.insert(0, {"text": "Confirmar", "callback_data": f"save:{draft['id']}"})
+    draft_id = draft["id"]
+    field_buttons = [
+        [{"text": DRAFT_FIELDS[field][0], "callback_data": f"draftfield:{draft_id}:{field}"} for field in row]
+        for row in (("name", "amount"), ("purchase", "due"))
+    ]
+    category_buttons = [{"text": "Escolher categoria", "callback_data": f"cats:{draft_id}:0"}]
+    if not editing:
+        category_buttons.append({"text": "Parcelas", "callback_data": f"draftfield:{draft_id}:installments"})
     telegram_api(
         token, "sendMessage", chat_id=chat_id,
         text=(
@@ -922,12 +980,9 @@ def send_draft(token, chat_id, draft):
             f"Compra: {purchase.strftime('%d/%m/%Y') if purchase else 'Sem data'}\n"
             f"{'Primeiro vencimento' if count > 1 else 'Vencimento'}: {due:%d/%m/%Y}"
             + category_scope
-            + ("\n\nMe diga o que quer mudar, por exemplo “valor 15 e vence dia 10”."
-               if editing else "\n\nEstá certo? Toque em Confirmar. Se precisar, me diga o que quer corrigir.")
+            + "\n\nToque no campo que quer alterar ou me diga o que mudar."
         ),
-        reply_markup={"inline_keyboard": [
-            buttons, [{"text": "Escolher categoria", "callback_data": f"cats:{draft['id']}:0"}],
-        ]},
+        reply_markup={"inline_keyboard": [buttons, *field_buttons, category_buttons]},
     )
 
 
@@ -1016,20 +1071,25 @@ def process_message(token, bot_id, telegram_id, message):
         reply(text, reply_markup=keyboard)
         return
 
+    replied_to = message.get("reply_to_message") or {}
+    prompt = replied_to.get("text", "")
+    replied_to_bot = (replied_to.get("from") or {}).get("id") == bot_id
+    field_prompt = DRAFT_FIELD_PROMPT.match(prompt) if replied_to_bot and isinstance(prompt, str) else None
+
     now = datetime.now(LOCAL_ZONE)
     keyboard = menu_keyboard(now.date())
     first_name = (message.get("from", {}).get("first_name") or "").strip()
     salutation = f"Olá, {first_name}!" if first_name else "Olá!"
-    if help_requested or MENU_RETURN.fullmatch(account_text):
+    if not field_prompt and (help_requested or MENU_RETURN.fullmatch(account_text)):
         send_main_menu(token, telegram_id, compact=False)
         return
-    if greeting:
+    if not field_prompt and greeting:
         send_main_menu(token, telegram_id, intro=salutation)
         return
-    if CREATE_REQUEST.fullmatch(plain):
+    if not field_prompt and CREATE_REQUEST.fullmatch(plain):
         reply(CREATE_HELP)
         return
-    if THANKS.fullmatch(plain):
+    if not field_prompt and THANKS.fullmatch(plain):
         send_main_menu(token, telegram_id, intro="De nada! Estou por aqui se precisar.")
         return
 
@@ -1159,11 +1219,11 @@ def process_message(token, bot_id, telegram_id, message):
             return True
         return False
 
-    if lowered.startswith("/"):
+    if not field_prompt and lowered.startswith("/"):
         if not reply_local_query():
             send_main_menu(token, telegram_id, compact=False)
         return
-    selection = COPIED_EXPENSE.fullmatch(content) if len(content) <= 450 else None
+    selection = COPIED_EXPENSE.fullmatch(content) if not field_prompt and len(content) <= 450 else None
     if len(content) > 300 and selection is None:
         reply("Envie uma despesa por vez em até 300 caracteres.")
         return
@@ -1179,9 +1239,7 @@ def process_message(token, bot_id, telegram_id, message):
         show_edit_selection(token, telegram_id, user_id, draft, choose_category=choose_category)
         return
 
-    category_request = CREATE_CATEGORY.fullmatch(content)
-    replied_to = message.get("reply_to_message") or {}
-    prompt = replied_to.get("text", "")
+    category_request = None if field_prompt else CREATE_CATEGORY.fullmatch(content)
     expected_username = (
         prompt.removeprefix(CATEGORY_NAME_PROMPT)
         if (replied_to.get("from") or {}).get("id") == bot_id and prompt.startswith(CATEGORY_NAME_PROMPT)
@@ -1245,7 +1303,6 @@ def process_message(token, bot_id, telegram_id, message):
               }]]})
         return
 
-    replied_to_bot = (replied_to.get("from") or {}).get("id") == bot_id
     replied_buttons = (replied_to.get("reply_markup") or {}).get("inline_keyboard", [])
     target_ids = {
         int(match[1]) for row in replied_buttons for button in row
@@ -1261,7 +1318,7 @@ def process_message(token, bot_id, telegram_id, message):
             return None
         return telegram_store.latest_draft(user_id, telegram_id, bot_id, message_id)
 
-    if CATEGORY_PICK.fullmatch(plain):
+    if not field_prompt and CATEGORY_PICK.fullmatch(plain):
         previous = revision_target()
         if previous:
             send_category_picker(token, telegram_id, user_id, previous["id"])
@@ -1302,6 +1359,40 @@ def process_message(token, bot_id, telegram_id, message):
         send_draft(token, telegram_id, draft)
 
     today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
+
+    if field_prompt:
+        draft_id = int(field_prompt["id"])
+        field = next(key for key, (label, _) in DRAFT_FIELDS.items() if label == field_prompt["label"])
+        original = telegram_store.get_pending_draft(user_id, telegram_id, bot_id, draft_id)
+        if original is None:
+            reply("Essa prévia não está mais em aberto. Abra ou envie a despesa novamente.")
+            return
+        try:
+            updated = edit_selected_field(original["expense"], field, message["text"].strip(), today)
+        except ValueError as error:
+            send_field_prompt(token, telegram_id, draft_id, field, error=str(error))
+            return
+        apply_revision(original, updated)
+        return
+
+    single_change = parse_revision_clause(content) if len(EDIT_FIELD_SEPARATOR.split(content)) == 1 else None
+    direct_name = single_change[1] if single_change and single_change[0] == "name" else None
+    name_from_to = NAME_FROM_TO.fullmatch(content)
+    if direct_name or name_from_to:
+        original = revision_target()
+        if original is not None:
+            current = original["expense"]
+            if name_from_to and telegram_ai.normalize(name_from_to["old"].strip()) != telegram_ai.normalize(current["description"]):
+                reply("Esse nome não bate com a prévia atual. Toque em “Nome” na despesa que quer alterar.")
+                return
+            new_name = (direct_name or name_from_to["name"]).strip(' “”“"\'')
+            try:
+                updated = edit_selected_field(current, "name", new_name, today)
+            except ValueError as error:
+                reply(str(error))
+                return
+            apply_revision(original, updated)
+            return
 
     date_change = COMBINED_DATE_CHANGE.fullmatch(content)
     date_only = (
@@ -1663,6 +1754,24 @@ def process_update(token, update):
         )
         if action == "expenses":
             send_main_menu(token, telegram_id, compact=True)
+        return
+
+    field_action = re.fullmatch(r"draftfield:([0-9]{1,10}):(name|amount|purchase|due|installments)", data)
+    if field_action:
+        user_id = telegram_store.linked_user(telegram_id)
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        if user_id is None:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Diga “oi” para vincular sua conta primeiro.")
+            return
+        draft_id, field = int(field_action[1]), field_action[2]
+        draft = telegram_store.get_pending_draft(user_id, telegram_id, bot_id, draft_id)
+        if draft is None:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa prévia não está mais em aberto.")
+        elif field == "installments" and draft["expense"].get("payment_id"):
+            telegram_api(token, "sendMessage", chat_id=telegram_id,
+                         text="Para alterar parcelas de uma compra já cadastrada, use a tela Despesas.")
+        else:
+            send_field_prompt(token, telegram_id, draft_id, field)
         return
 
     category_action = re.fullmatch(r"(cats|cat):([0-9]{1,10}):([0-9]{1,10})", callback.get("data") or "")
