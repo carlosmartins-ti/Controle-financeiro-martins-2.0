@@ -71,7 +71,7 @@ VOCABULARY = set("""
     este estou fatura fevereiro fiz foi faculdade forma gasto gastos gastei gasolina hoje
     ifood informe internet janeiro julho junho lancamento lancar lanche luz maio marco mercado
     mes mensal minha minhas meu meus mostra mostrar no na nos notas novembro o ontem outubro p
-    paga pagas pago pagos paguei para parcela parcelado parcelar parcelas parte passada
+    paga pagar pagas pago pagos paguei nao pra aberto abertas abertos resta restam quitar quitado quitadas faltando para parcela parcelado parcelar parcelas parte passada
     passado pendente pendentes periodo pix plano por posto pro proxima proximo qual quanto
     quero r reais real recarga registra registrar restaurante resumo saldo semana setembro
     soma supermercado tem tenho total trabalho transporte tres uber ultima ultimo um uma valor
@@ -91,12 +91,13 @@ VOCABULARY = set("""
     ponto virgula traco hifen letra caractere trecho final inicio substituir substitui somente apenas
 """.split())
 FIELDS = {
-    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "search_expenses", "revise",
+    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "search_expenses", "pending_expenses", "expense_pdf", "revise",
          "help", "greeting", "thanks", "create_help", "logout", "switch_account", "clarify", "unsupported"]},
     "description_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "search_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "single_payment": {"type": "boolean"},
+    "pending_total_only": {"type": "boolean"},
     "amount_token": {"type": "integer"},
     "installments_token": {"type": "integer"},
     "parcel_type": {"type": "string", "enum": ["total", "unit"]},
@@ -124,8 +125,17 @@ search_tokens com a referência somente do trecho a procurar. Pessoas, lojas ou 
 podem estar marcados como PALAVRA. Exemplo: “preciso ver despesas com o nome de
 PALAVRA” é search_expenses. Não descarte o filtro. Omitir period busca em todos os meses. Se
 disserem um mês ou ano, indique period somente se o mês de referência estiver definido.
-“Me dá um resumo”, “quanto gastei?” e “como está meu mês?” usam summary.
-Pedidos de excluir, dar baixa ou cadastrar receitas são unsupported.
+“Me dá um resumo”, “quanto gastei?” e “como está meu mês?” usam summary. Pedidos de PDF usam
+expense_pdf. Em summary, list_expenses, edit_expenses e expense_pdf, também preserve o cartão
+ou a categoria mencionada em category_tokens, sem incluir preposições nem o mês.
+Para consultar contas não pagas, use pending_expenses. Interprete gírias, abreviações e erros de digitação pelo contexto.
+“O que falta para eu paga”, “me diz o que ainda tenho que quitar” e “quais contas seguem em aberto” pedem a lista.
+“Quanto resta quitar?” pede o total: use pending_total_only true só quando a pergunta pedir um valor.
+Se houver cartão ou categoria, use category_tokens com os índices do nome completo, incluindo PALAVRA
+para nomes mascarados. Não descarte filtros. Para pendências, preserve o mês pedido no campo period
+e use clarify com missing scope para intervalos de dias, várias datas, contas vencidas ou outros filtros não mensais.
+Uma pergunta sobre o que falta pagar é consulta, mesmo com prévia aberta. Pedidos para pagar, marcar
+como pago, excluir, dar baixa ou cadastrar receitas são unsupported.
 Com prévia aberta, trate como revise apenas correções: “na verdade foi X”, “muda a
 categoria para X”, “vencimento dia X” ou “corrige para 3x”. Se não houver prévia aberta,
 pedidos gerais para editar algo já salvo usam edit_expenses; instruções específicas de
@@ -158,10 +168,10 @@ Em "X em N vezes", parcel_type é total. Separe compra de vencimento; a data lig
 tomorrow ou o índice em texto de um token DATA ou do dia inteiro em "dia N" ou "vence N".
 Omita a data que não foi mencionada. Para data explícita que não puder interpretar, retorne
 clarify com missing date.
-Para summary, list_expenses e edit_expenses, use period current, previous, next ou explicit. Se o
+Para summary, list_expenses, edit_expenses, expense_pdf e pending_expenses, use period current, previous, next ou explicit. Se o
 usuário indicar um mês pelo nome ou por DATA, use explicit: o mês e o ano são lidos localmente.
 “Preciso ver o resumo de dezembro” é summary com period explicit. Para dias, semanas,
-intervalos ou filtros por categoria, use clarify com missing scope. Não invente campos.
+intervalos ou filtros sem suporte, use clarify com missing scope. Não invente campos.
 """.strip()
 
 

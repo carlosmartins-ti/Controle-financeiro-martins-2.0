@@ -120,8 +120,8 @@ PENDING_REQUEST = re.compile(
     r"consultar|conferir|mandar|manda|enviar|passa|passar) )?"
     r"(?:(?:quais(?: sao)?|veja) )?(?:(?:as|minhas|os|meus|todas as|todos os) )?"
     r"(?P<topic>(?:quanto|o que|que|quais contas|quais despesas|qual valor|qual o valor) "
-    r"(?:(?:eu|me) )?(?:ainda )?(?:falta(?:m)? (?:ainda )?(?:(?:para|pra|p|a) (?:eu )?)?pagar|"
-    r"(?:tenho|tem|preciso) (?:para |pra |a |de )?pagar|nao paguei|(?:esta|ta|ficou) (?:em aberto|pendente))|"
+    r"(?:(?:eu|me) )?(?:ainda )?(?:falta(?:m)? (?:ainda )?(?:(?:para|pra|p|a) (?:eu )?)?pagar?|"
+    r"(?:tenho|tem|preciso) (?:para |pra |a |de )?pagar?|nao paguei|(?:esta|ta|ficou) (?:em aberto|pendente))|"
     r"(?:contas|despesas|pagamentos|boletos)(?: (?:que )?(?:ainda )?(?:estao|ficaram))? (?:em aberto|pendentes|a pagar|pra pagar|para pagar|nao pagos|nao pagas)|"
     r"(?:o )?(?:valor|total) (?:em aberto|pendente|a pagar)|"
     r"(?:tem|tenho|ha) (?:alguma |algo )?(?:contas? |despesas? )?(?:em aberto|pendente|a pagar)|"
@@ -910,6 +910,10 @@ def process_message(token, bot_id, telegram_id, message):
         text, keyboard = expense_panel(user_id, month, page=page)
         reply(text, reply_markup=keyboard)
 
+    def reply_pending(month, *, category=None, total_only=False):
+        text, buttons = pending_panel(user_id, month, category=category, total_only=total_only)
+        reply(text, reply_markup=buttons)
+
     def reply_lookup(term, today, period=None):
         if not 1 <= len(term) <= 80 or not any(char.isalnum() for char in term):
             reply("Qual trecho do nome você quer buscar? Por exemplo, “despesas com o nome Nicolly”.")
@@ -992,99 +996,104 @@ def process_message(token, bot_id, telegram_id, message):
         reply("Qual cartão você quer consultar neste mês?", reply_markup={"inline_keyboard": keyboard})
         return
 
-    leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
-    category_text = leading_period["request"] if leading_period else plain
-    pending = PENDING_REQUEST.fullmatch(category_text.removesuffix(" por favor"))
-    if pending:
-        scope = pending["scope"] or ""
-        if scope.startswith("para o mes de "):
-            scope = scope.removeprefix("para o mes ")
-        explicit_period = PENDING_PERIOD.fullmatch(scope)
-        trailing_period = explicit_period["period"] if explicit_period else None
-        category = None
-        if scope and not explicit_period:
-            category_match = PENDING_CATEGORY.fullmatch(scope)
-            if not category_match:
-                reply("Entendi que você quer ver o que falta pagar. Posso consultar um mês e, se quiser, filtrar por cartão ou categoria. Exemplo: “contas em aberto em dezembro”.")
-                return
-            name = re.sub(r"^categoria(?: de| da| do)? ", "", category_match["name"])
+    def reply_local_query(*, pending_only=False):
+        leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
+        category_text = leading_period["request"] if leading_period else plain
+        pending = PENDING_REQUEST.fullmatch(category_text.removesuffix(" por favor"))
+        if pending:
+            scope = pending["scope"] or ""
+            if scope.startswith("para o mes de "):
+                scope = scope.removeprefix("para o mes ")
+            explicit_period = PENDING_PERIOD.fullmatch(scope)
+            trailing_period = explicit_period["period"] if explicit_period else None
+            category = None
+            if scope and not explicit_period:
+                category_match = PENDING_CATEGORY.fullmatch(scope)
+                if not category_match:
+                    reply("Entendi que você quer ver o que falta pagar. Posso consultar um mês e, se quiser, filtrar por cartão ou categoria. Exemplo: “contas em aberto em dezembro”.")
+                    return True
+                name = re.sub(r"^categoria(?: de| da| do)? ", "", category_match["name"])
+                categories = repos.list_categories(user_id)
+                category = category_for_change(user_id, name, categories=categories)
+                if category is None and (match := LOOKUP_PERIOD_END.search(name)):
+                    trailing_period = match["period"]
+                    category = category_for_change(user_id, name[:match.start()].strip(), categories=categories)
+                if category is None:
+                    reply("De qual cartão ou categoria você quer ver as despesas em aberto?")
+                    return True
+            try:
+                month = summary_month(now.date(), leading_period["period"] if leading_period else trailing_period)
+                if leading_period and trailing_period and month != summary_month(now.date(), trailing_period):
+                    reply("Você mencionou dois meses. Qual deles devo consultar?")
+                    return True
+            except ValueError as error:
+                reply(str(error))
+                return True
+            total_only = pending["topic"].startswith(("quanto ", "qual valor ", "qual o valor ", "valor ", "total "))
+            reply_pending(month, category=category, total_only=total_only)
+            return True
+        if pending_only:
+            return False
+        category_report = CATEGORY_REPORT.fullmatch(category_text.removesuffix(" por favor"))
+        if category_report:
+            name = re.sub(r"^categoria(?: de| do| da)?(?: |$)", "", category_report["category"])
+            if name == "cartao":
+                name = "cartao de credito"
             categories = repos.list_categories(user_id)
             category = category_for_change(user_id, name, categories=categories)
+            trailing_period = None
             if category is None and (match := LOOKUP_PERIOD_END.search(name)):
                 trailing_period = match["period"]
-                category = category_for_change(user_id, name[:match.start()].strip(), categories=categories)
+                name = name[:match.start()].strip()
+                category = category_for_change(user_id, name, categories=categories)
             if category is None:
-                reply("De qual cartão ou categoria você quer ver as despesas em aberto?")
-                return
-        try:
-            month = summary_month(now.date(), leading_period["period"] if leading_period else trailing_period)
-            if leading_period and trailing_period and month != summary_month(now.date(), trailing_period):
-                reply("Você mencionou dois meses. Qual deles devo consultar?")
-                return
-        except ValueError as error:
-            reply(str(error))
-            return
-        total_only = pending["topic"].startswith(("quanto ", "qual valor ", "qual o valor ", "valor ", "total "))
-        text, buttons = pending_panel(user_id, month, category=category, total_only=total_only)
-        reply(text, reply_markup=buttons)
-        return
-    category_report = CATEGORY_REPORT.fullmatch(category_text.removesuffix(" por favor"))
-    if category_report:
-        name = re.sub(r"^categoria(?: de| do| da)?(?: |$)", "", category_report["category"])
-        if name == "cartao":
-            name = "cartao de credito"
-        categories = repos.list_categories(user_id)
-        category = category_for_change(user_id, name, categories=categories)
-        trailing_period = None
-        if category is None and (match := LOOKUP_PERIOD_END.search(name)):
-            trailing_period = match["period"]
-            name = name[:match.start()].strip()
-            category = category_for_change(user_id, name, categories=categories)
-        if category is None:
-            reply("Qual categoria você quer consultar? Me diga o nome como aparece no app, por exemplo “Cartão BB”.")
-            return
-        try:
-            period = leading_period["period"] if leading_period else trailing_period
-            month = summary_month(now.date(), period)
-            if leading_period and trailing_period and month != summary_month(now.date(), trailing_period):
-                reply("Você mencionou dois meses. Qual deles devo consultar para esse cartão ou categoria?")
-                return
-        except ValueError as error:
-            reply(str(error))
-            return
-        topic = category_report["topic"]
-        if topic.startswith("pdf"):
-            send_expenses_pdf(token, telegram_id, user_id, month, category=category)
-        else:
-            page = 0 if topic in {"despesas", "todas as despesas"} else None
-            text, buttons = expense_panel(user_id, month, page=page, category=category)
-            reply(text, reply_markup=buttons)
-        return
-    lookup = parse_expense_lookup(content)
-    if lookup is not None:
-        term, period = lookup
-        reply_lookup(term, now.date(), period)
-        return
-    named_edit = NAMED_EXPENSE_EDIT.fullmatch(content)
-    if named_edit and not EDIT_EXPENSES.fullmatch(plain):
-        term = named_edit["term"].strip(' “”“"\'').rstrip(".")
-        reply_lookup(term, now.date())
-        return
-    pdf_request = EXPENSE_PDF.fullmatch(plain)
-    if pdf_request:
-        reply_period(now.date(), pdf_request["period"], intent="expense_pdf")
-        return
-    edit_request = EDIT_EXPENSES.fullmatch(plain)
-    if edit_request:
-        reply_period(now.date(), edit_request["period"], intent="edit_expenses")
-        return
-    request = SUMMARY_REQUEST.fullmatch(plain.removeprefix("/"))
-    if request:
-        intent = "list_expenses" if request["topic"] in {"despesas", "gastos"} else "summary"
-        reply_period(now.date(), request["period"], intent=intent)
-        return
+                reply("Qual categoria você quer consultar? Me diga o nome como aparece no app, por exemplo “Cartão BB”.")
+                return True
+            try:
+                period = leading_period["period"] if leading_period else trailing_period
+                month = summary_month(now.date(), period)
+                if leading_period and trailing_period and month != summary_month(now.date(), trailing_period):
+                    reply("Você mencionou dois meses. Qual deles devo consultar para esse cartão ou categoria?")
+                    return True
+            except ValueError as error:
+                reply(str(error))
+                return True
+            topic = category_report["topic"]
+            if topic.startswith("pdf"):
+                send_expenses_pdf(token, telegram_id, user_id, month, category=category)
+            else:
+                page = 0 if topic in {"despesas", "todas as despesas"} else None
+                text, buttons = expense_panel(user_id, month, page=page, category=category)
+                reply(text, reply_markup=buttons)
+            return True
+        lookup = parse_expense_lookup(content)
+        if lookup is not None:
+            term, period = lookup
+            reply_lookup(term, now.date(), period)
+            return True
+        named_edit = NAMED_EXPENSE_EDIT.fullmatch(content)
+        if named_edit and not EDIT_EXPENSES.fullmatch(plain):
+            term = named_edit["term"].strip(' “”“"\'').rstrip(".")
+            reply_lookup(term, now.date())
+            return True
+        pdf_request = EXPENSE_PDF.fullmatch(plain)
+        if pdf_request:
+            reply_period(now.date(), pdf_request["period"], intent="expense_pdf")
+            return True
+        edit_request = EDIT_EXPENSES.fullmatch(plain)
+        if edit_request:
+            reply_period(now.date(), edit_request["period"], intent="edit_expenses")
+            return True
+        request = SUMMARY_REQUEST.fullmatch(plain.removeprefix("/"))
+        if request:
+            intent = "list_expenses" if request["topic"] in {"despesas", "gastos"} else "summary"
+            reply_period(now.date(), request["period"], intent=intent)
+            return True
+        return False
+
     if lowered.startswith("/"):
-        reply(HELP, reply_markup=keyboard)
+        if not reply_local_query():
+            reply(HELP, reply_markup=keyboard)
         return
     selection = COPIED_EXPENSE.fullmatch(content) if len(content) <= 450 else None
     if len(content) > 300 and selection is None:
@@ -1225,67 +1234,80 @@ def process_message(token, bot_id, telegram_id, message):
         send_draft(token, telegram_id, draft)
 
     today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
-    clauses = EDIT_FIELD_SEPARATOR.split(content)
-    changes = [parse_revision_clause(clause.strip()) for clause in clauses]
-    if changes[0] and (changes[0][0] != "card" or not re.search(r"\d", clauses[0])):
-        original = revision_target()
-        if original is None:
-            reply("Qual despesa você quer corrigir? Escolha na lista ou cole a linha da despesa.",
-                  reply_markup={"inline_keyboard": [[{
-                      "text": "Escolher despesa", "callback_data": f"expensepage:{today:%Y%m}:0",
-                  }]]})
-            return
-        if None in changes:
-            reply("Entendi parte da correção. Manda o restante de novo para eu ajustar tudo na mesma prévia.")
-            return
+
+    def reply_local_write():
+        clauses = EDIT_FIELD_SEPARATOR.split(content)
+        changes = [parse_revision_clause(clause.strip()) for clause in clauses]
+        if changes[0] and (changes[0][0] != "card" or not re.search(r"\d", clauses[0])):
+            original = revision_target()
+            if original is None:
+                reply("Qual despesa você quer corrigir? Escolha na lista ou cole a linha da despesa.",
+                      reply_markup={"inline_keyboard": [[{
+                          "text": "Escolher despesa", "callback_data": f"expensepage:{today:%Y%m}:0",
+                      }]]})
+                return True
+            if None in changes:
+                reply("Entendi parte da correção. Manda o restante de novo para eu ajustar tudo na mesma prévia.")
+                return True
+            try:
+                updated, category = revise_locally(user_id, original["expense"], changes, today)
+            except UnknownCategory as error:
+                reply(f"Não encontrei a categoria “{error}”. Escolha uma da sua conta abaixo."
+                      + (" As demais correções ainda não foram aplicadas." if len(changes) > 1 else ""))
+                send_category_picker(token, telegram_id, user_id, original["id"])
+                return True
+            except (ValueError, OverflowError) as error:
+                reply(str(error))
+                return True
+            apply_revision(original, updated, category)
+            return True
+
+        if re.match(r"(?:(?:eu )?(?:quero|preciso) )?(?:excluir|deletar|apagar|remover|dar baixa|"
+                    r"cadastrar receita|lancar receita)\b", plain):
+            reply("Para excluir, dar baixa ou lançar receitas, abra o app. Posso abrir suas despesas aqui.",
+                  reply_markup=keyboard)
+            return True
+
         try:
-            updated, category = revise_locally(user_id, original["expense"], changes, today)
-        except UnknownCategory as error:
-            reply(f"Não encontrei a categoria “{error}”. Escolha uma da sua conta abaixo."
-                  + (" As demais correções ainda não foram aplicadas." if len(changes) > 1 else ""))
-            send_category_picker(token, telegram_id, user_id, original["id"])
-            return
-        except (ValueError, OverflowError) as error:
+            expense = telegram_ai.quick_expense(content, today)
+        except ValueError as error:
             reply(str(error))
-            return
-        apply_revision(original, updated, category)
-        return
+            return True
+        if expense is not None:
+            preview_expense(expense)
+            return True
 
-    if re.match(r"(?:(?:eu )?(?:quero|preciso) )?(?:excluir|deletar|apagar|remover|dar baixa|"
-                r"cadastrar receita|lancar receita)\b", plain):
-        reply("Para excluir, dar baixa ou lançar receitas, abra o app. Posso abrir suas despesas aqui.",
-              reply_markup=keyboard)
-        return
+        return False
 
-    try:
-        expense = telegram_ai.quick_expense(content, today)
-    except ValueError as error:
-        reply(str(error))
-        return
-    if expense is not None:
-        preview_expense(expense)
-        return
-
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        reply("Não consegui entender esse pedido. Se for uma correção, abra a despesa e me diga o que quer mudar. "
-              "Você pode dizer “valor 60”, “vence dia 10” ou “categoria Cartão BB”.",
-              reply_markup=keyboard)
-        return
-    tokens, masked = telegram_ai.masked_tokens(content)
-    model = os.getenv("GEMINI_MODEL", "").strip() or telegram_ai.DEFAULT_MODEL
     original = revision_target()
-    try:
-        result = telegram_ai.ask_gemini(masked, key, model, has_draft=original is not None)
-    except telegram_ai.GeminiUnavailable as error:
-        logger.warning("Gemini indisponível%s", " por limite de requisições" if error.quota else "")
-        reply(
-            "O limite do Gemini foi atingido. Tente novamente mais tarde."
-            if error.quota else "A interpretação do Gemini está indisponível. Tente reenviar a mensagem mais tarde."
-        )
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    model_error = None
+    result = None
+    if key:
+        tokens, masked = telegram_ai.masked_tokens(content)
+        model = os.getenv("GEMINI_MODEL", "").strip() or telegram_ai.DEFAULT_MODEL
+        try:
+            result = telegram_ai.ask_gemini(masked, key, model, has_draft=original is not None)
+        except telegram_ai.GeminiUnavailable as error:
+            model_error = error
+            logger.warning("Gemini indisponível%s", " por limite de requisições" if error.quota else "")
+    if result is None:
+        if reply_local_query() or reply_local_write():
+            return
+        if model_error:
+            reply("A interpretação por IA está indisponível agora. Pode tentar de novo em instantes.",
+                  reply_markup=keyboard)
+        else:
+            reply("Me diga o que você quer consultar, anotar ou corrigir.", reply_markup=keyboard)
         return
 
     intent = result.get("intent")
+    if intent in {"unsupported", "clarify", "help", "expense", "revise"} and reply_local_query():
+        return
+    if intent == "clarify" and result.get("missing") != "scope" and reply_local_write():
+        return
+    if intent in {"summary", "list_expenses"} and reply_local_query(pending_only=True):
+        return
     if intent in {"logout", "switch_account"}:
         action = "switch" if intent == "switch_account" else "logout"
         text, keyboard = account_prompt(user_id, telegram_id, action)
@@ -1303,6 +1325,57 @@ def process_message(token, bot_id, telegram_id, message):
     if intent == "create_help":
         reply(CREATE_HELP)
         return
+    if intent in {"pending_expenses", "summary", "list_expenses", "edit_expenses", "expense_pdf"}:
+        indexes = result.get("category_tokens")
+        category = None
+        remaining = content
+        if indexes is not None:
+            try:
+                name = telegram_ai.text_at(tokens, indexes)
+            except ValueError:
+                name = ""
+            if name:
+                name = re.sub(r"(?i)^categoria(?: de| da| do)? ", "", name)
+                category = category_for_change(user_id, name)
+                remaining = " ".join(word for i, word in enumerate(tokens, 1) if i not in indexes)
+        if (indexes is not None and category is None) or (
+            category is None and CATEGORY_FILTER_MARKER.search(plain)
+        ):
+            if not reply_local_query():
+                reply("De qual cartão ou categoria você quer consultar as despesas?")
+            return
+
+        period_text = telegram_ai.normalize(remaining)
+        without_dates = NON_MONTH_DATES.sub(" ", period_text)
+        if without_dates != period_text:
+            reply("Qual mês você quer consultar? Por exemplo, “contas em aberto em dezembro”.")
+            return
+        periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
+        model_period = result.get("period")
+        if len(periods) > 1 or (not periods and model_period == "explicit"):
+            reply("Qual mês você quer consultar? Por exemplo, “contas em aberto em dezembro”.")
+            return
+        if not periods and model_period not in AI_RELATIVE_PERIODS and intent != "pending_expenses":
+            if not reply_local_query():
+                reply(CLARIFICATIONS["period"])
+            return
+        period = periods[0] if periods else AI_RELATIVE_PERIODS.get(model_period)
+        try:
+            month = summary_month(today, period)
+        except ValueError as error:
+            reply(str(error))
+            return
+        if intent == "pending_expenses":
+            reply_pending(month, category=category, total_only=result.get("pending_total_only") is True)
+        elif intent == "expense_pdf":
+            send_expenses_pdf(token, telegram_id, user_id, month, category=category)
+        elif intent == "summary" and category is None:
+            reply(summary(user_id, month))
+        else:
+            page = 0 if intent == "edit_expenses" else None
+            text, buttons = expense_panel(user_id, month, page=page, category=category)
+            reply(text, reply_markup=buttons)
+        return
     if intent == "search_expenses":
         indexes = result.get("search_tokens")
         try:
@@ -1318,20 +1391,6 @@ def process_message(token, bot_id, telegram_id, message):
             return
         period = periods[0] if periods else AI_RELATIVE_PERIODS.get(result.get("period"))
         reply_lookup(term, today, period)
-        return
-    if intent in {"summary", "list_expenses", "edit_expenses"}:
-        if intent != "edit_expenses" and CATEGORY_FILTER_MARKER.search(plain):
-            reply("Entendi que você quer filtrar por cartão ou categoria. Pode dizer “qual o valor do Cartão BB em dezembro?”.")
-            return
-        period_text = NON_MONTH_DATES.sub(" ", plain)
-        periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
-        if len(periods) == 1:
-            reply_period(today, periods[0], intent=intent)
-            return
-        if not periods and result.get("period") in AI_RELATIVE_PERIODS:
-            reply_period(today, AI_RELATIVE_PERIODS[result["period"]], intent=intent)
-            return
-        reply(CLARIFICATIONS["period"])
         return
     if intent == "revise":
         if original is None:
