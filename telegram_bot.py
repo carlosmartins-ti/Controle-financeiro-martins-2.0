@@ -89,7 +89,7 @@ SUMMARY_REQUEST = re.compile(
     r"pode (?:me )?(?:mostrar|dar|mandar|dizer)|diz|diga|passa|passe|faz|faca|"
     r"ver|saber|consultar|conferir|ter|receber|listar|lista|liste|buscar|busque|procurar|procure) )?"
     r"(?:(?:todas as|todos os|um|o|as|os|meu|minha|minhas|meus) )?"
-    r"(?P<topic>resumo(?: (?:financeiro|dos gastos))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
+    r"(?P<topic>resumo(?: (?:financeiro|dos gastos|das despesas|de despesas))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
     r"contas em aberto|contas a pagar|quanto (?:eu )?(?:gastei|ja paguei|paguei)|"
     r"quanto (?:me )?(?:sobra|sobrou)|quanto (?:ainda )?falta pagar|"
     r"o que (?:ainda )?falta pagar|o que tenho (?:para|pra|a) pagar|como estao (?:as|minhas) contas|"
@@ -127,6 +127,10 @@ CATEGORY_REPORT = re.compile(
 CATEGORY_REPORT_REVERSED = re.compile(
     r"(?P<category>.+?) (?P<report>resumo(?: total| financeiro)?|valor total|total|despesas)"
     r"(?P<period> .+)?"
+)
+REPORT_EXCLUSION = re.compile(
+    r"(?P<request>.+?)\s+(?:sem(?: (?:contar|considerar|incluir|somar))?|exceto|tirando|menos)\s+"
+    r"(?:(?:a|o|as|os)\s+)?(?P<name>.+)"
 )
 PAY_REQUEST = re.compile(
     r"(?:(?:eu )?(?:quero|preciso|gostaria de) )?(?:marcar?|marque|colocar?|coloque|"
@@ -202,7 +206,7 @@ LINK_GUIDANCE = (
 MENU_ACTION = re.compile(r"menu:(summary|create):([0-9]{4})(0[1-9]|1[0-2])")
 EXPENSE_PANEL_ACTION = re.compile(
     r"(expenses|expensepage|expensepdf|expensepending|expensepay|expensepayname):([0-9]{4})(0[1-9]|1[0-2])"
-    r"(?::([0-9]{1,8}))?(?::c([0-9]{1,10}))?"
+    r"(?::([0-9]{1,8}))?(?::([cx])([0-9]{1,10}))?"
 )
 EXPENSE_LINE_SEPARATOR = r"[·•|]"
 COPIED_EXPENSE = re.compile(
@@ -424,15 +428,37 @@ def summary_month(today, period=None):
     return date(year, month_number, 1)
 
 
-def summary(user_id, month):
+def report_rows(rows, category, excluded):
+    if category is not None:
+        rows = [row for row in rows if row["category_id"] == category["id"]]
+    if excluded is not None:
+        rows = [row for row in rows if row["category_id"] != excluded["id"]]
+    return rows
+
+
+def report_category_label(category, excluded):
+    if excluded is not None:
+        return f" · sem {excluded['name']}"
+    return f" · {category['name']}" if category else ""
+
+
+def report_category_suffix(category, excluded):
+    if excluded is not None:
+        return f":x{excluded['id']}"
+    return f":c{category['id']}" if category else ""
+
+
+def summary(user_id, month, *, excluded=None):
     snapshot = repos.get_month_snapshot(user_id, month.month, month.year)
     zero = Decimal("0.00")
-    total = sum((row["amount"] for row in snapshot["rows"]), zero)
-    paid = sum((row["amount"] for row in snapshot["rows"] if row["paid"]), zero)
+    rows = report_rows(snapshot["rows"], None, excluded)
+    total = sum((row["amount"] for row in rows), zero)
+    paid = sum((row["amount"] for row in rows if row["paid"]), zero)
     income = Decimal(str(snapshot["budget"]["income"]))
     return (
         f"Resumo de {month:%m/%Y}\n"
-        f"Renda planejada: {brl(income)}\n"
+        + (f"Filtro aplicado · sem {excluded['name']}\n" if excluded else "")
+        + f"Renda planejada: {brl(income)}\n"
         f"Despesas: {brl(total)}\n"
         f"Pago: {brl(paid)}\n"
         f"Em aberto: {brl(total - paid)}\n"
@@ -498,14 +524,13 @@ def expense_listing_line(row):
     return f"{due:%d/%m/%Y} · {description} · {brl(row['amount'])}\n{category} · {status}"
 
 
-def expense_panel(user_id, month, *, page=None, category=None):
+def expense_panel(user_id, month, *, page=None, category=None, excluded=None):
     rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
-    qualifier = f" · {category['name']}" if category else ""
+    qualifier = report_category_label(category, excluded)
     heading = f"Despesas de {month:%m/%Y}{qualifier}"
     period = month.strftime("%Y%m")
-    suffix = f":c{category['id']}" if category else ""
-    if category:
-        rows = [row for row in rows if row["category_id"] == category["id"]]
+    suffix = report_category_suffix(category, excluded)
+    rows = report_rows(rows, category, excluded)
     pdf = {"text": "Baixar PDF", "callback_data": f"expensepdf:{period}{suffix}"}
     if not rows:
         return f"Nenhuma despesa em {month:%m/%Y}{qualifier}.", {"inline_keyboard": []}
@@ -549,19 +574,18 @@ def expense_panel(user_id, month, *, page=None, category=None):
     )
 
 
-def pending_panel(user_id, month, *, category=None, page=0, total_only=False, marking=False):
+def pending_panel(user_id, month, *, category=None, excluded=None, page=0, total_only=False, marking=False):
     snapshot = repos.get_month_snapshot(user_id, month.month, month.year)
     rows = [
-        row for row in snapshot["rows"]
-        if not row["paid"] and (category is None or row["category_id"] == category["id"])
+        row for row in report_rows(snapshot["rows"], category, excluded) if not row["paid"]
     ]
     rows.sort(key=lambda row: (row["due_date"], row["id"]))
-    label = f"{month:%m/%Y}" + (f" · {category['name']}" if category else "")
+    label = f"{month:%m/%Y}{report_category_label(category, excluded)}"
     if not rows:
         return f"Nenhuma despesa em aberto em {label}.", {"inline_keyboard": []}
 
     period = month.strftime("%Y%m")
-    suffix = f":c{category['id']}" if category else ""
+    suffix = report_category_suffix(category, excluded)
     total = sum((row["amount"] for row in rows), Decimal("0.00"))
     count = len(rows)
     noun = "despesa" if count == 1 else "despesas"
@@ -590,7 +614,7 @@ def pending_panel(user_id, month, *, category=None, page=0, total_only=False, ma
         buttons.append([{"text": "Buscar por nome no mês", "callback_data": f"expensepayname:{period}"}])
     if navigation:
         buttons.append(navigation)
-    if not marking:
+    if not marking and excluded is None:
         buttons.append([{"text": "Marcar como paga", "callback_data": f"expensepay:{period}:{page}{suffix}"}])
     heading += "\nEscolha a despesa que já pagou." if marking else ""
     return f"{heading}\n\n{details}", {"inline_keyboard": buttons}
@@ -647,13 +671,12 @@ def send_bulk_payment_confirmation(token, chat_id, user_id, month, category):
     telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": buttons})
 
 
-def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
+def send_expenses_pdf(token, chat_id, user_id, month, *, category=None, excluded=None):
     from export_utils import export_pdf_bytes
 
     rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
-    qualifier = f" · {category['name']}" if category else ""
-    if category:
-        rows = [row for row in rows if row["category_id"] == category["id"]]
+    qualifier = report_category_label(category, excluded)
+    rows = report_rows(rows, category, excluded)
     if not rows:
         telegram_api(token, "sendMessage", chat_id=chat_id, text=f"Nenhuma despesa em {month:%m/%Y}{qualifier}.")
         send_main_menu(token, chat_id, compact=True)
@@ -672,6 +695,8 @@ def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
     pdf = export_pdf_bytes(records, escape(f"Despesas - {month:%m/%Y}{qualifier}"))
     boundary = secrets.token_hex(24)
     suffix = f"_categoria_{category['id']}" if category else ""
+    if excluded:
+        suffix = f"_sem_categoria_{excluded['id']}"
     filename = f"despesas_{month:%Y-%m}{suffix}.pdf"
     prefix = (
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n"
@@ -1285,6 +1310,69 @@ def process_message(token, bot_id, telegram_id, message):
             categories = repos.list_categories(user_id)
         return categories
 
+    def send_excluded_report(month, name, intent, *, total_only=False):
+        excluded = category_for_change(user_id, name, categories=report_categories())
+        if excluded is None:
+            reply("Qual cartão ou categoria quer deixar fora? Diga o nome cadastrado no app.")
+        elif intent == "summary":
+            reply_with_menu(summary(user_id, month, excluded=excluded))
+        elif intent == "expense_pdf":
+            send_expenses_pdf(token, telegram_id, user_id, month, excluded=excluded)
+        else:
+            if intent == "pending_expenses":
+                text, buttons = pending_panel(user_id, month, excluded=excluded, total_only=total_only)
+            else:
+                text, buttons = expense_panel(user_id, month, excluded=excluded)
+            reply_with_menu(text, reply_markup=buttons)
+
+    def reply_local_exclusion():
+        leading = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
+        phrase = leading["request"] if leading else plain
+        split = REPORT_EXCLUSION.fullmatch(phrase.removesuffix(" por favor"))
+        if not split:
+            return False
+        head = split["request"].removesuffix(" agora")
+        pending = PENDING_REQUEST.fullmatch(head)
+        pdf = EXPENSE_PDF.fullmatch(head)
+        general = SUMMARY_REQUEST.fullmatch(head)
+        if not (pending or pdf or general):
+            return False
+
+        name = re.sub(r"^categoria(?: de| da| do)? ", "", split["name"])
+        _, trailing_period = report_category_and_period(user_id, name, categories=report_categories())
+        if trailing_period:
+            tail = LOOKUP_PERIOD_END.search(name)
+            name = name[:tail.start()].strip()
+        mentioned = [leading["period"]] if leading else []
+        if pending and pending["scope"]:
+            scope = PENDING_PERIOD.fullmatch(pending["scope"])
+            if not scope:
+                reply("Qual mês quer consultar deixando essa categoria fora?")
+                return True
+            mentioned.append(scope["period"])
+        if (pdf or general) and (pdf or general)["period"]:
+            mentioned.append((pdf or general)["period"])
+        if trailing_period:
+            mentioned.append(trailing_period)
+        try:
+            periods = {summary_month(now.date(), period) for period in mentioned}
+        except ValueError as error:
+            reply(str(error))
+            return True
+        if len(periods) > 1:
+            reply("Você mencionou dois meses. Qual deles devo consultar?")
+            return True
+        month = next(iter(periods), now.date().replace(day=1))
+        if pending:
+            intent = "pending_expenses"
+        elif pdf:
+            intent = "expense_pdf"
+        else:
+            intent = "list_expenses" if general["topic"] in {"despesas", "gastos"} else "summary"
+        total_only = bool(pending and pending["topic"].startswith(("quanto ", "qual ", "valor ", "total ")))
+        send_excluded_report(month, name, intent, total_only=total_only)
+        return True
+
     def reply_local_query(*, pending_only=False, category_only=False):
         leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
         category_text = leading_period["request"] if leading_period else plain
@@ -1645,7 +1733,7 @@ def process_message(token, bot_id, telegram_id, message):
             model_error = error
             logger.warning("Gemini indisponível%s", " por limite de requisições" if error.quota else "")
     if result is None:
-        if reply_local_query() or reply_local_write():
+        if reply_local_exclusion() or reply_local_query() or reply_local_write():
             return
         if model_error:
             reply("A interpretação por IA está indisponível agora. Pode tentar de novo em instantes.",
@@ -1655,6 +1743,8 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     intent = result.get("intent")
+    if reply_local_exclusion():
+        return
     if intent in {"unsupported", "clarify", "help", "expense", "revise"} and reply_local_query():
         return
     if (
@@ -1706,6 +1796,28 @@ def process_message(token, bot_id, telegram_id, message):
             choose_payment_category(month, name if category_indexes is not None else "", all_pending=all_pending)
         else:
             choose_payment(month, name)
+        return
+    if "exclude_category_tokens" in result and intent in {"pending_expenses", "summary", "list_expenses", "expense_pdf"}:
+        indexes = result["exclude_category_tokens"]
+        try:
+            name = telegram_ai.text_at(tokens, indexes)
+            name = re.sub(r"(?i)^categoria(?: de| da| do)? ", "", name)
+            words = " ".join(word for i, word in enumerate(tokens, 1) if i not in indexes)
+            periods = list(dict.fromkeys(m.group() for m in MONTH_MENTION.finditer(telegram_ai.normalize(words))))
+            model_period = result.get("period")
+            if len(periods) > 1 or (not periods and model_period == "explicit"):
+                reply("Qual mês você quer consultar deixando essa categoria fora?")
+                return
+            month = summary_month(today, periods[0] if periods else AI_RELATIVE_PERIODS.get(model_period))
+        except (ValueError, TypeError) as error:
+            reply(str(error))
+            return
+        send_excluded_report(month, name, intent, total_only=result.get("pending_total_only") is True)
+        return
+    if REPORT_EXCLUSION.fullmatch(plain) and CATEGORY_FILTER_MARKER.search(plain) and intent in {
+        "pending_expenses", "summary", "list_expenses", "expense_pdf", "search_expenses",
+    }:
+        reply("Qual cartão ou categoria quer deixar fora? Diga o nome cadastrado no app.")
         return
     if intent in {"pending_expenses", "summary", "list_expenses", "edit_expenses", "expense_pdf"}:
         indexes = result.get("category_tokens")
@@ -1980,7 +2092,9 @@ def process_update(token, update):
         if user_id is None:
             telegram_api(token, "sendMessage", chat_id=telegram_id, text="Diga “oi” para vincular sua conta primeiro.")
             return
-        action, year, month, page_text, category_id = panel_action.groups()
+        action, year, month, page_text, filter_mode, category_id = panel_action.groups()
+        if filter_mode == "x" and action not in {"expenses", "expensepage", "expensepdf", "expensepending"}:
+            return
         if not 1900 <= int(year) <= 2199:
             return
         period = date(int(year), int(month), 1)
@@ -1993,16 +2107,19 @@ def process_update(token, update):
             if category is None:
                 telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa categoria não está na sua conta atual.")
                 return
+        excluded = category if filter_mode == "x" else None
+        if excluded is not None:
+            category = None
         if action == "expensepdf":
-            send_expenses_pdf(token, telegram_id, user_id, period, category=category)
+            send_expenses_pdf(token, telegram_id, user_id, period, category=category, excluded=excluded)
             return
         if action in {"expensepending", "expensepay"}:
             text, keyboard = pending_panel(
-                user_id, period, page=int(page_text or "0"), category=category, marking=action == "expensepay",
+                user_id, period, page=int(page_text or "0"), category=category, excluded=excluded, marking=action == "expensepay",
             )
         else:
             page = int(page_text or "0") if action == "expensepage" else None
-            text, keyboard = expense_panel(user_id, period, page=page, category=category)
+            text, keyboard = expense_panel(user_id, period, page=page, category=category, excluded=excluded)
         telegram_api(
             token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
             text=text, reply_markup=keyboard,

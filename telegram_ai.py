@@ -76,7 +76,7 @@ VOCABULARY = set("""
     ifood informe internet janeiro julho junho lancamento lancar lanche luz maio marco mercado
     mes mensal minha minhas meu meus mostra mostrar no na nos notas novembro o ontem outubro p
     paga pagar pagas pago pagos paguei pagou marcar marque marca baixa baixar algumas nao pra aberto abertas abertos resta restam quitar quitado quitadas faltando para parcela parcelado parcelar parcelas parte passada
-    passado pendente pendentes periodo pix plano por posto pro proxima proximo qual quanto
+    sem exceto tirando considerar incluir desconsiderar passado pendente pendentes periodo pix plano por posto pro proxima proximo qual quanto
     quero r reais real recarga registra registrar restaurante resumo saldo semana setembro
     soma supermercado tem tenho total trabalho transporte tres uber ultima ultimo um uma valor
     venda venceu vence vencimento via viagem x vezes academia alimentacao combustivel escola
@@ -101,6 +101,7 @@ FIELDS = {
     "mark_all": {"type": "boolean"},
     "payment_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "search_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+    "exclude_category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "single_payment": {"type": "boolean"},
     "pending_total_only": {"type": "boolean"},
@@ -138,6 +139,10 @@ pode aparecer sozinho, antes ou depois do pedido. Referencie PALAVRA quando for 
 do nome de uma categoria ou cartão cadastrado pelo usuário, incluindo apelidos e os nomes
 de bancos mascarados. “Consulta despesas cartão PALAVRA” é list_expenses, não uma busca pela descrição.
 Se nenhum mês for mencionado, use period current.
+Em consultas, “sem”, “exceto” ou “sem considerar” um cartão ou categoria significa excluir
+essa categoria do resultado. Use exclude_category_tokens com os índices do nome e não
+category_tokens. “Resumo de despesas sem a categoria de cartão PALAVRA” usa summary
+com exclude_category_tokens. Esse filtro não altera as despesas cadastradas.
 Para consultar contas não pagas, use pending_expenses. Interprete gírias, abreviações e erros de digitação pelo contexto.
 “O que falta para eu paga”, “me diz o que ainda tenho que quitar” e “quais contas seguem em aberto” pedem a lista.
 “Quanto resta quitar?” pede o total: use pending_total_only true só quando a pergunta pedir um valor.
