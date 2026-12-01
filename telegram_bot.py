@@ -137,6 +137,16 @@ PAY_NAMED = re.compile(
     r"(?:(?:eu )?(?:quero|preciso) )?(?:dar baixa (?:em|na|no)|pagar|paguei)(?: (?P<name>.+))?"
 )
 PAY_GENERIC = re.compile(r"(?:(?:algumas?|minhas|as|uma|a) )?(?:despesas?|contas?|boletos?|lancamentos?)")
+PAY_ALL_WORD = re.compile(r"\b(?:todos?|todas?|tudo)\b")
+PAY_CATEGORY_SCOPE = re.compile(
+    r"(?:(?P<lead>.+?) )?(?:(?:(?:na|da|de) )?categoria(?: (?:do|da|de))? (?P<category>.+)"
+    r"|(?:no|do|pelo) (?P<card>cartao(?: .+)?))"
+)
+PAY_ALL_CATEGORY = re.compile(
+    r"(?:todas as despesas|todas as contas|todas|todos|tudo) "
+    r"(?:que (?:estao|ficaram) )?(?:do|da|de|no|na) (?P<category>.+)"
+)
+PAY_BULK_ACTION = re.compile(r"paybulk:([0-9]{4})(0[1-9]|1[0-2]):([0-9]{1,10}):([a-f0-9]{32})")
 PAY_NAME_PROMPT = re.compile(r"^🔎 Qual despesa você já pagou em (0[1-9]|1[0-2])/([0-9]{4})\?")
 PAY_CONFIRM_ACTION = re.compile(r"pay:(view|confirm):([0-9]{1,19})(?::([a-f0-9]{32}))?")
 PENDING_REQUEST = re.compile(
@@ -612,6 +622,27 @@ def send_payment_confirmation(token, chat_id, user_id, payment_id):
         buttons = [[
             {"text": "Confirmar que paguei", "callback_data": f"pay:confirm:{row['id']}:{row['version']}"},
             {"text": "Voltar às despesas", "callback_data": f"expensepay:{row['due_date']:%Y%m}:0"},
+        ]]
+    telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": buttons})
+
+
+def send_bulk_payment_confirmation(token, chat_id, user_id, month, category):
+    rows = telegram_payments.bulk_preview(user_id, month, category["id"])
+    label = f"{category['name']} · {month:%m/%Y}"
+    buttons = []
+    if not rows:
+        text = f"Nenhuma despesa em aberto em {label}."
+    else:
+        total = sum((row["amount"] for row in rows), Decimal("0"))
+        text = (
+            f"Marcar todas como pagas?\n\n{label}\n"
+            f"{len(rows)} despesa(s) em aberto · {brl(total)}\n\n"
+            "Confirme se você já pagou esse grupo de despesas."
+        )
+        version = telegram_payments.bulk_version(rows)
+        buttons = [[
+            {"text": "Confirmar todas", "callback_data": f"paybulk:{month:%Y%m}:{category['id']}:{version}"},
+            {"text": "Ver despesas em aberto", "callback_data": f"expensepending:{month:%Y%m}:0:c{category['id']}"},
         ]]
     telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": buttons})
 
@@ -1114,6 +1145,17 @@ def process_message(token, bot_id, telegram_id, message):
             reply(f"Encontrei {len(matches)} despesas em aberto em {month:%m/%Y}. Qual você já pagou?",
                   reply_markup={"inline_keyboard": buttons})
 
+    def choose_payment_category(month, name, *, all_pending):
+        name = re.sub(r"(?i)^categoria(?: de| da| do)? ", "", name)
+        category = category_for_change(user_id, name) if name else None
+        if category is None:
+            reply("Qual cartão ou categoria você quer usar? Diga o nome cadastrado no app.")
+        elif all_pending:
+            send_bulk_payment_confirmation(token, telegram_id, user_id, month, category)
+        else:
+            text, buttons = pending_panel(user_id, month, category=category, marking=True)
+            reply(text, reply_markup=buttons)
+
     def payment_intent(phrase):
         leading = CATEGORY_REPORT_PERIOD_START.fullmatch(phrase)
         phrase = leading["request"] if leading else phrase
@@ -1136,7 +1178,15 @@ def process_message(token, bot_id, telegram_id, message):
         except ValueError as error:
             reply(str(error))
             return True
-        choose_payment(month, "" if PAY_GENERIC.fullmatch(name) else name)
+        if scope := PAY_CATEGORY_SCOPE.fullmatch(name):
+            all_pending = bool(PAY_ALL_WORD.search(scope["lead"] or ""))
+            choose_payment_category(month, scope["category"] or scope["card"], all_pending=all_pending)
+        elif scope := PAY_ALL_CATEGORY.fullmatch(name):
+            choose_payment_category(month, scope["category"], all_pending=True)
+        elif PAY_ALL_WORD.search(name):
+            choose_payment_category(month, "", all_pending=True)
+        else:
+            choose_payment(month, "" if PAY_GENERIC.fullmatch(name) else name)
         return True
 
     content = message.get("text")
@@ -1632,7 +1682,8 @@ def process_message(token, bot_id, telegram_id, message):
         reply(CREATE_HELP)
         return
     if intent == "mark_paid":
-        indexes = result.get("payment_tokens")
+        category_indexes = result.get("category_tokens")
+        indexes = category_indexes if category_indexes is not None else result.get("payment_tokens")
         try:
             name = telegram_ai.text_at(tokens, indexes) if indexes is not None else ""
         except ValueError:
@@ -1650,7 +1701,11 @@ def process_message(token, bot_id, telegram_id, message):
         except ValueError as error:
             reply(str(error))
             return
-        choose_payment(month, name)
+        all_pending = result.get("mark_all") is True
+        if category_indexes is not None or all_pending or CATEGORY_FILTER_MARKER.search(plain) and indexes is None:
+            choose_payment_category(month, name if category_indexes is not None else "", all_pending=all_pending)
+        else:
+            choose_payment(month, name)
         return
     if intent in {"pending_expenses", "summary", "list_expenses", "edit_expenses", "expense_pdf"}:
         indexes = result.get("category_tokens")
@@ -1809,6 +1864,34 @@ def process_update(token, update):
         return
 
     data = callback.get("data") or ""
+    if bulk := PAY_BULK_ACTION.fullmatch(data):
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        user_id = telegram_store.linked_user(telegram_id)
+        year, month_number, category_id, version = bulk.groups()
+        if user_id is None or not 1900 <= int(year) <= 2199:
+            return
+        month = date(int(year), int(month_number), 1)
+        category = next((row for row in repos.list_categories(user_id) if row["id"] == int(category_id)), None)
+        if category is None:
+            telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa categoria não está na conta vinculada.")
+            return
+        today = datetime.now(LOCAL_ZONE).date()
+        status, rows = telegram_payments.confirm_bulk_paid(user_id, telegram_id, month, category["id"], version, today)
+        if status == "paid":
+            total = sum((row["amount"] for row in rows), Decimal("0"))
+            text = f"✅ {len(rows)} despesa(s) marcada(s) como paga(s).\n\n{category['name']} · {month:%m/%Y}\nTotal: {brl(total)}\nPagamento registrado em {today:%d/%m/%Y}."
+        else:
+            text = {
+                "empty": "Não há mais despesas em aberto nesse grupo.",
+                "changed": "A lista mudou. Peça para marcar novamente e confira as despesas antes de confirmar.",
+                "missing": "Não consegui validar a conta vinculada.",
+            }[status]
+        telegram_api(token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
+                     text=text, reply_markup={"inline_keyboard": []})
+        if status == "paid":
+            send_main_menu(token, telegram_id, compact=True)
+        return
+
     if pay := PAY_CONFIRM_ACTION.fullmatch(data):
         action, raw_id, version = pay.groups()
         telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])

@@ -98,6 +98,7 @@ FIELDS = {
     "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "search_expenses", "pending_expenses", "mark_paid", "expense_pdf", "revise",
          "help", "greeting", "thanks", "create_help", "logout", "switch_account", "clarify", "unsupported"]},
     "description_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+    "mark_all": {"type": "boolean"},
     "payment_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "search_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
@@ -146,7 +147,11 @@ e use clarify com missing scope para intervalos de dias, várias datas, contas v
 Uma pergunta sobre o que falta pagar é consulta, mesmo com prévia aberta. Para registrar que
 uma despesa existente foi paga, use mark_paid. Indique payment_tokens com o nome da despesa,
 sem verbo, artigo inicial ou mês. Ex.: “marcar PALAVRA como paga”. Se a pessoa pedir para marcar
-algumas despesas sem dizer quais, use mark_paid e omita payment_tokens. O mês indicado é o
+algumas despesas sem dizer quais, use mark_paid e omita payment_tokens. Quando indicar um
+cartão ou categoria, inclua category_tokens com os índices do nome registrado pelo usuário.
+Use mark_all true apenas se a pessoa pedir explicitamente todas as despesas daquele grupo.
+Nesses pedidos a categoria é um filtro, não o nome de uma despesa. Abrange apenas as despesas
+em aberto do mês. O mês indicado é o
 período da despesa. O bot apresenta uma confirmação. Para uma compra nova com valor e item,
 use expense. Não trate pedidos negados como mark_paid. Exclusão, cadastrar receitas e executar
 transferências ou pagamentos bancários são unsupported.
