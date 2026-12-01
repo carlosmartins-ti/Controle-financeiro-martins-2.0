@@ -101,15 +101,20 @@ LOOKUP_PERIOD_END = re.compile(
     rf"\s+(?=(?:de |do |no |em |para |mes |proximo |este |esse |neste |desse |deste ))"
     rf"(?P<period>{PERIOD_PATTERN})$"
 )
+CATEGORY_REPORT_PERIOD_START = re.compile(
+    rf"^(?=(?:para|em|de|no|do) )(?P<period>{PERIOD_PATTERN})\s+(?P<request>.+)$"
+)
 CATEGORY_REPORT = re.compile(
     rf"(?:{GREETING} )?(?:(?:eu )?(?:preciso|quero|queria|gostaria)(?: de)? )?"
     r"(?:(?:me )?(?:ver|mostra|mostrar|manda|mandar|da|traz|traga|consultar|buscar|listar|"
     r"baixar|gerar|pode me mostrar) )?(?:(?:o|as|os|um|minhas|meus) )?"
-    r"(?P<topic>resumo(?: financeiro)?|(?:todas as )?despesas|gastos|quanto (?:eu )?gastei|"
-    r"quanto (?:ainda )?falta pagar|pdf(?: das despesas)?) "
+    r"(?P<topic>resumo(?: financeiro| d[ao]s? (?:despesas?|gastos?))?|"
+    r"(?:todas as )?despesas|gastos|(?:qual (?:e )?(?:o )?)?(?:valor(?: total)?|total)(?: d[ao] fatura)?|"
+    r"fatura|quanto (?:eu )?gastei|quanto (?:ainda )?falta pagar|pdf(?: das despesas)?) "
     r"(?:(?:de|da|do|no|na|em|com|por) )?(?:meu |minha )?"
-    r"(?P<category>(?:cartao|categoria)\b.+|bb(?: .+)?|itau(?: .+)?|banco do brasil(?: .+)?)"
+    r"(?P<category>(?:cartao|categoria)\b(?: .+)?|bb(?: .+)?|itau(?: .+)?|banco do brasil(?: .+)?)(?: por favor)?"
 )
+CATEGORY_FILTER_MARKER = re.compile(r"\b(?:cartao|categoria|bb|banco do brasil|itau)\b")
 EDIT_EXPENSES = re.compile(
     r"(?:(?:quero|preciso|gostaria de) )?(?:editar|alterar|corrigir|ajustar) "
     r"(?:(?:a|as|minha|minhas|uma) )?despesas?"
@@ -916,26 +921,29 @@ def process_message(token, bot_id, telegram_id, message):
         reply("De nada! Estou por aqui se precisar.")
         return
 
-    lookup = parse_expense_lookup(content)
-    if lookup is not None:
-        term, period = lookup
-        reply_lookup(term, now.date(), period)
-        return
-    category_report = CATEGORY_REPORT.fullmatch(plain)
+    leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
+    category_text = leading_period["request"] if leading_period else plain
+    category_report = CATEGORY_REPORT.fullmatch(category_text.removesuffix(" por favor"))
     if category_report:
-        name = re.sub(r"^categoria(?: de| do| da)? ", "", category_report["category"])
+        name = re.sub(r"^categoria(?: de| do| da)?(?: |$)", "", category_report["category"])
+        if name == "cartao":
+            name = "cartao de credito"
         categories = repos.list_categories(user_id)
         category = category_for_change(user_id, name, categories=categories)
-        period = None
+        trailing_period = None
         if category is None and (match := LOOKUP_PERIOD_END.search(name)):
-            period = match["period"]
+            trailing_period = match["period"]
             name = name[:match.start()].strip()
             category = category_for_change(user_id, name, categories=categories)
         if category is None:
             reply("Qual categoria você quer consultar? Me diga o nome como aparece no app, por exemplo “Cartão BB”.")
             return
         try:
+            period = leading_period["period"] if leading_period else trailing_period
             month = summary_month(now.date(), period)
+            if leading_period and trailing_period and month != summary_month(now.date(), trailing_period):
+                reply("Você mencionou dois meses. Qual deles devo consultar para esse cartão ou categoria?")
+                return
         except ValueError as error:
             reply(str(error))
             return
@@ -943,9 +951,14 @@ def process_message(token, bot_id, telegram_id, message):
         if topic.startswith("pdf"):
             send_expenses_pdf(token, telegram_id, user_id, month, category=category)
         else:
-            page = 0 if topic.endswith("despesas") else None
+            page = 0 if topic in {"despesas", "todas as despesas"} else None
             text, buttons = expense_panel(user_id, month, page=page, category=category)
             reply(text, reply_markup=buttons)
+        return
+    lookup = parse_expense_lookup(content)
+    if lookup is not None:
+        term, period = lookup
+        reply_lookup(term, now.date(), period)
         return
     named_edit = NAMED_EXPENSE_EDIT.fullmatch(content)
     if named_edit and not EDIT_EXPENSES.fullmatch(plain):
@@ -1202,6 +1215,9 @@ def process_message(token, bot_id, telegram_id, message):
         reply_lookup(term, today, period)
         return
     if intent in {"summary", "list_expenses", "edit_expenses"}:
+        if intent != "edit_expenses" and CATEGORY_FILTER_MARKER.search(plain):
+            reply("Entendi que você quer filtrar por cartão ou categoria. Pode dizer “qual o valor do Cartão BB em dezembro?”.")
+            return
         period_text = NON_MONTH_DATES.sub(" ", plain)
         periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
         if len(periods) == 1:
