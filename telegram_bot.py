@@ -492,15 +492,15 @@ def menu_keyboard(month):
     ]}
 
 
-def send_main_menu(token, chat_id, *, intro=None, compact=True):
+def send_main_menu(token, chat_id, *, intro=None, compact=True, pdf_button=None):
     if compact and intro is None:
         text = "✨ De volta ao menu! O que vamos organizar agora?"
     else:
         text = f"{intro}\n\n{HELP}" if intro else HELP
-    telegram_api(
-        token, "sendMessage", chat_id=chat_id, text=text,
-        reply_markup=menu_keyboard(datetime.now(LOCAL_ZONE).date()),
-    )
+    keyboard = menu_keyboard(datetime.now(LOCAL_ZONE).date())
+    if pdf_button is not None:
+        keyboard["inline_keyboard"].insert(1, [pdf_button])
+    telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup=keyboard)
 
 
 def link_keyboard(url):
@@ -678,12 +678,17 @@ def send_bulk_payment_confirmation(token, chat_id, user_id, month, category):
     telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": buttons})
 
 
-def report_pdf_keyboard(month, *, category=None, excluded=None, pending_only=False, keyboard=None):
+def report_pdf_button(month, *, category=None, excluded=None, pending_only=False):
     action = "expensependingpdf" if pending_only else "expensepdf"
     data = f"{action}:{month:%Y%m}{report_category_suffix(category, excluded)}"
+    return {"text": "Baixar PDF", "callback_data": data}
+
+
+def report_pdf_keyboard(month, *, category=None, excluded=None, pending_only=False, keyboard=None):
+    pdf_button = report_pdf_button(month, category=category, excluded=excluded, pending_only=pending_only)
     rows = (keyboard or {}).get("inline_keyboard", [])
-    if not any(button.get("callback_data") == data for row in rows for button in row):
-        rows = [*rows, [{"text": "Baixar PDF", "callback_data": data}]]
+    if not any(button.get("callback_data") == pdf_button["callback_data"] for row in rows for button in row):
+        rows = [*rows, [pdf_button]]
     return {"inline_keyboard": rows}
 
 
@@ -1139,7 +1144,10 @@ def process_message(token, bot_id, telegram_id, message, *, update_id=None):
             bot_id, telegram_id, user_id, update_id, month, category=category, excluded=excluded,
             pending_only=pending_only,
         )
-        send_main_menu(token, telegram_id, compact=True)
+        send_main_menu(
+            token, telegram_id, compact=True,
+            pdf_button=report_pdf_button(month, category=category, excluded=excluded, pending_only=pending_only),
+        )
 
     def reply_period(today, period=None, *, intent="summary"):
         try:
@@ -2153,7 +2161,7 @@ def process_update(token, update):
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, reply_markup=buttons)
         if action == "summary":
             telegram_reports.remember(bot_id, telegram_id, user_id, update.get("update_id"), period)
-            send_main_menu(token, telegram_id, compact=True)
+            send_main_menu(token, telegram_id, compact=True, pdf_button=report_pdf_button(period))
         return
 
     panel_action = EXPENSE_PANEL_ACTION.fullmatch(callback.get("data") or "")
@@ -2208,7 +2216,10 @@ def process_update(token, update):
                 pending_only=action == "expensepending",
             )
         if action == "expenses":
-            send_main_menu(token, telegram_id, compact=True)
+            send_main_menu(
+                token, telegram_id, compact=True,
+                pdf_button=report_pdf_button(period, category=category, excluded=excluded),
+            )
         return
 
     field_action = re.fullmatch(r"draftfield:([0-9]{1,10}):(name|amount|purchase|due|installments)", data)
