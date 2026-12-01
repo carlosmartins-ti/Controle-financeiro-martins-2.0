@@ -109,14 +109,14 @@ CATEGORY_REPORT = re.compile(
     r"(?:(?:me )?(?:ver|mostra|mostrar|manda|mandar|da|traz|traga|consultar|buscar|listar|"
     r"consulta|baixar|gerar|pode me mostrar) )?(?:(?:o|as|os|um|minhas|meus) )?"
     r"(?P<topic>resumo(?: financeiro| total| d[ao]s? (?:despesas?|gastos?))?|"
-    r"(?:todas as )?despesas|gastos|(?:qual (?:e )?(?:o )?)?(?:valor(?: total)?|total)(?: d[ao] fatura)?|"
     r"(?:qual (?:e )?(?:o )?)?(?:valor|total) d[ao]s? (?:despesas?|gastos?)|"
+    r"(?:todas as )?despesas|gastos|(?:qual (?:e )?(?:o )?)?(?:valor(?: total)?|total)(?: d[ao] fatura)?|"
     r"fatura|quanto (?:eu )?gastei|quanto (?:ainda )?falta pagar|pdf(?: das despesas)?) "
     r"(?:(?:de|da|do|no|na|em|com|por) )?(?:meu |minha )?"
-    r"(?P<category>(?:cartao|categoria)\b(?: .+)?|bb(?: .+)?|itau(?: .+)?|banco do brasil(?: .+)?)(?: por favor)?"
+    r"(?P<category>.+)"
 )
-CARD_REPORT_REVERSED = re.compile(
-    r"(?P<card>cartao\b.+?) (?P<report>resumo(?: total| financeiro)?|valor total|total|despesas)"
+CATEGORY_REPORT_REVERSED = re.compile(
+    r"(?P<category>.+?) (?P<report>resumo(?: total| financeiro)?|valor total|total|despesas)"
     r"(?P<period> .+)?"
 )
 PENDING_REQUEST = re.compile(
@@ -135,10 +135,10 @@ PENDING_REQUEST = re.compile(
 )
 PENDING_CATEGORY = re.compile(
     r"(?:(?:de|da|do|no|na|em|com|por) )?(?:meu |minha )?"
-    r"(?P<name>(?:cartao|categoria) [a-z0-9].*|bb|itau|banco do brasil)"
+    r"(?P<name>.+)"
 )
 PENDING_PERIOD = re.compile(rf"(?P<period>{PERIOD_PATTERN})")
-CATEGORY_FILTER_MARKER = re.compile(r"\b(?:cartao|categoria|bb|banco do brasil|itau)\b")
+CATEGORY_FILTER_MARKER = re.compile(r"\b(?:cartao|categoria)\b")
 EDIT_EXPENSES = re.compile(
     r"(?:(?:quero|preciso|gostaria de) )?(?:editar|alterar|corrigir|ajustar) "
     r"(?:(?:a|as|minha|minhas|uma) )?despesas?"
@@ -724,6 +724,17 @@ def category_for_change(user_id, name, *, categories=None):
     return card_category(categories, words, exact=True) or card_category(categories, f"cartao {words}", exact=True)
 
 
+def report_category_and_period(user_id, name, *, categories):
+    name = re.sub(r"^categoria(?: de| da| do)? ", "", name)
+    if name == "cartao":
+        return None, None
+    category = category_for_change(user_id, name, categories=categories)
+    if category is None and (match := LOOKUP_PERIOD_END.search(name)):
+        category = category_for_change(user_id, name[:match.start()].strip(), categories=categories)
+        return category, match["period"]
+    return category, None
+
+
 class UnknownCategory(ValueError):
     pass
 
@@ -1008,6 +1019,14 @@ def process_message(token, bot_id, telegram_id, message):
         reply("Qual cartão você quer consultar neste mês?", reply_markup={"inline_keyboard": keyboard})
         return
 
+    categories = None
+
+    def report_categories():
+        nonlocal categories
+        if categories is None:
+            categories = repos.list_categories(user_id)
+        return categories
+
     def reply_local_query(*, pending_only=False, category_only=False):
         leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
         category_text = leading_period["request"] if leading_period else plain
@@ -1025,12 +1044,9 @@ def process_message(token, bot_id, telegram_id, message):
                 if not category_match:
                     reply("Entendi que você quer ver o que falta pagar. Posso consultar um mês e, se quiser, filtrar por cartão ou categoria. Exemplo: “contas em aberto em dezembro”.")
                     return True
-                name = re.sub(r"^categoria(?: de| da| do)? ", "", category_match["name"])
-                categories = repos.list_categories(user_id)
-                category = category_for_change(user_id, name, categories=categories)
-                if category is None and (match := LOOKUP_PERIOD_END.search(name)):
-                    trailing_period = match["period"]
-                    category = category_for_change(user_id, name[:match.start()].strip(), categories=categories)
+                category, trailing_period = report_category_and_period(
+                    user_id, category_match["name"], categories=report_categories(),
+                )
                 if category is None:
                     reply("De qual cartão ou categoria você quer ver as despesas em aberto?")
                     return True
@@ -1047,26 +1063,29 @@ def process_message(token, bot_id, telegram_id, message):
             return True
         if pending_only:
             return False
-        if reversed_report := CARD_REPORT_REVERSED.fullmatch(category_text):
-            category_text = (
-                f"{reversed_report['report']} do {reversed_report['card']}"
+        category_report = CATEGORY_REPORT.fullmatch(category_text)
+        category = None
+        ordinary_summary = SUMMARY_REQUEST.fullmatch(category_text)
+        if category_report and not (ordinary_summary and ordinary_summary["period"]):
+            category, trailing_period = report_category_and_period(
+                user_id, category_report["category"], categories=report_categories(),
+            )
+        if category is None and (reversed_report := CATEGORY_REPORT_REVERSED.fullmatch(category_text)):
+            candidate = (
+                f"{reversed_report['report']} do {reversed_report['category']}"
                 f"{reversed_report['period'] or ''}"
             )
-        category_report = CATEGORY_REPORT.fullmatch(category_text)
-        if category_report:
-            name = re.sub(r"^categoria(?: de| do| da)?(?: |$)", "", category_report["category"])
-            if name == "cartao":
-                name = "cartao de credito"
-            categories = repos.list_categories(user_id)
-            category = category_for_change(user_id, name, categories=categories)
-            trailing_period = None
-            if category is None and (match := LOOKUP_PERIOD_END.search(name)):
-                trailing_period = match["period"]
-                name = name[:match.start()].strip()
-                category = category_for_change(user_id, name, categories=categories)
-            if category is None:
-                reply("Qual categoria você quer consultar? Me diga o nome como aparece no app, por exemplo “Cartão BB”.")
-                return True
+            reversed_query = CATEGORY_REPORT.fullmatch(candidate)
+            if reversed_query:
+                category, trailing_period = report_category_and_period(
+                    user_id, reversed_query["category"], categories=report_categories(),
+                )
+                if category is not None:
+                    category_report = reversed_query
+        if category is None and category_report and CATEGORY_FILTER_MARKER.search(category_report["category"]):
+            reply("Qual cartão ou categoria você quer consultar? Pode usar o nome cadastrado no app.")
+            return True
+        if category is not None:
             try:
                 period = leading_period["period"] if leading_period else trailing_period
                 month = summary_month(now.date(), period)
@@ -1363,14 +1382,23 @@ def process_message(token, bot_id, telegram_id, message):
                 name = ""
             if name:
                 name = re.sub(r"(?i)^categoria(?: de| da| do)? ", "", name)
-                category = category_for_change(user_id, name)
+                category = category_for_change(user_id, name, categories=report_categories())
                 remaining = " ".join(word for i, word in enumerate(tokens, 1) if i not in indexes)
-        if (indexes is not None and category is None) or (
-            category is None and CATEGORY_FILTER_MARKER.search(plain)
-        ):
-            if not reply_local_query():
+        if category is None:
+            if reply_local_query(category_only=intent != "pending_expenses", pending_only=intent == "pending_expenses"):
+                return
+            # A consulta em linguagem livre pode citar a categoria no fim
+            # mesmo quando o modelo devolve somente a intenção.
+            supplements = list(re.finditer(r"\b(?:de|do|da|no|na|em|com) (?:meu |minha )?", plain))
+            for candidate in supplements:
+                category, _ = report_category_and_period(
+                    user_id, plain[candidate.end():], categories=report_categories(),
+                )
+                if category is not None:
+                    break
+            if category is None and (indexes is not None or CATEGORY_FILTER_MARKER.search(plain)):
                 reply("De qual cartão ou categoria você quer consultar as despesas?")
-            return
+                return
 
         period_text = telegram_ai.normalize(remaining)
         without_dates = NON_MONTH_DATES.sub(" ", period_text)

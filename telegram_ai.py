@@ -86,7 +86,7 @@ VOCABULARY = set("""
     altera alterar ajusta ajustar categoria descricao descrever era errei muda mudar troca trocar
     verdade vista sera ser corrija correcao listar liste lista editar editada registradas todas todos
     busca buscar procure procurar nome dever deve deveria como opcoes opcao ajuda menu consigo fazer funciona voce ola oi
-    consulta consultar consulte ver itau bb bancario consegue pode podemos mostrar serve obrigado obrigada valeu agradeco conversar
+    consulta consultar consulte ver bancario consegue pode podemos mostrar serve obrigado obrigada valeu agradeco conversar
     sair deslogar desconectar usuario logout entrar outra conta
     ponto virgula traco hifen letra caractere trecho final inicio substituir substitui somente apenas
 """.split())
@@ -128,8 +128,9 @@ disserem um mês ou ano, indique period somente se o mês de referência estiver
 “Me dá um resumo”, “quanto gastei?” e “como está meu mês?” usam summary. Pedidos de PDF usam
 expense_pdf. Em summary, list_expenses, edit_expenses e expense_pdf, também preserve o cartão
 ou a categoria mencionada em category_tokens, sem incluir preposições nem o mês. O nome
-pode aparecer sozinho (“qual valor das despesas do Itaú?”) ou antes do pedido (“Cartão Itaú
-resumo total”). “Consulta despesas cartão Itaú” é list_expenses, não uma busca pela descrição.
+pode aparecer sozinho, antes ou depois do pedido. Referencie PALAVRA quando for parte
+do nome de uma categoria ou cartão cadastrado pelo usuário, incluindo apelidos e os nomes
+de bancos mascarados. “Consulta despesas cartão PALAVRA” é list_expenses, não uma busca pela descrição.
 Se nenhum mês for mencionado, use period current.
 Para consultar contas não pagas, use pending_expenses. Interprete gírias, abreviações e erros de digitação pelo contexto.
 “O que falta para eu paga”, “me diz o que ainda tenho que quitar” e “quais contas seguem em aberto” pedem a lista.
