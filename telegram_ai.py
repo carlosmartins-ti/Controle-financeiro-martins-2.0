@@ -85,14 +85,15 @@ VOCABULARY = set("""
     adiciona adicionar anota anotar coloque inclua ref data venc preciso gostaria queria consultar
     altera alterar ajusta ajustar categoria descricao descrever era errei muda mudar troca trocar
     verdade vista sera ser corrija correcao listar liste lista editar editada registradas todas todos
-    nome dever deve deveria como opcoes opcao ajuda menu consigo fazer funciona voce ola oi
+    busca buscar procure procurar nome dever deve deveria como opcoes opcao ajuda menu consigo fazer funciona voce ola oi
     consegue pode podemos mostrar serve obrigado obrigada valeu agradeco conversar
     sair deslogar desconectar usuario logout entrar outra conta
 """.split())
 FIELDS = {
-    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "revise",
+    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "search_expenses", "revise",
          "help", "greeting", "thanks", "create_help", "logout", "switch_account", "clarify", "unsupported"]},
     "description_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+    "search_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "single_payment": {"type": "boolean"},
     "amount_token": {"type": "integer"},
@@ -117,6 +118,11 @@ prévia aberta. “O que tem de opções?” e “como funciona?” são help. S
 é greeting e agradecimento sem pedido é thanks. Quando uma saudação acompanha um
 pedido, classifique o pedido. “Quero anotar uma despesa”, sem valor ou item, é create_help.
 “Ver todas as despesas” usa list_expenses. “Quero editar despesas” usa edit_expenses.
+Quando pedirem despesas por nome ou um trecho da descrição, use search_expenses e
+search_tokens com a referência somente do trecho a procurar. Pessoas, lojas ou itens
+podem estar marcados como PALAVRA. Exemplo: “preciso ver despesas com o nome de
+PALAVRA” é search_expenses. Não descarte o filtro. Omitir period busca em todos os meses. Se
+disserem um mês ou ano, indique period somente se o mês de referência estiver definido.
 “Me dá um resumo”, “quanto gastei?” e “como está meu mês?” usam summary.
 Pedidos de excluir, dar baixa ou cadastrar receitas são unsupported.
 Com prévia aberta, trate como revise apenas correções: “na verdade foi X”, “muda a

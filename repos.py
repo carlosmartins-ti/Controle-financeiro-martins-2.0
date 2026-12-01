@@ -386,6 +386,33 @@ def list_payments(user_id, month, year):
     return rows
 
 
+def search_payments_by_description(user_id, term, month=None):
+    """Busca por trecho do nome na conta, incluindo total e quantidade do filtro."""
+    period_sql = "AND p.month = %s AND p.year = %s" if month else ""
+    params = (user_id, term, month.month, month.year) if month else (user_id, term)
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT p.id, p.description, p.amount, p.due_date, p.paid, c.name AS category,
+                       COUNT(*) OVER () AS match_count, SUM(p.amount) OVER () AS match_total
+                FROM payments p
+                LEFT JOIN categories c ON c.id = p.category_id AND c.user_id = p.user_id
+                WHERE p.user_id = %s
+                  AND strpos(translate(lower(p.description),
+                        'áàâãäéèêëíìîïóòôõöúùûüçñ', 'aaaaaeeeeiiiiooooouuuucn'), %s) > 0
+                  {period_sql}
+                ORDER BY p.due_date DESC, p.id DESC
+                LIMIT 8
+                """,
+                params,
+            )
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
 def mark_paid(user_id, payment_id, paid):
     conn = get_connection()
     cur = conn.cursor()

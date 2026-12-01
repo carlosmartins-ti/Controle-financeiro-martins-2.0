@@ -78,7 +78,7 @@ SUMMARY_REQUEST = re.compile(
     r"(?:(?:eu )?(?:preciso|quero|queria|gostaria)(?: de)? )?"
     r"(?:(?:me )?(?:da|de|manda|mande|mostra|mostre|traz|traga|"
     r"pode (?:me )?(?:mostrar|dar|mandar|dizer)|diz|diga|passa|passe|faz|faca|"
-    r"ver|saber|consultar|conferir|ter|receber|listar|lista|liste) )?"
+    r"ver|saber|consultar|conferir|ter|receber|listar|lista|liste|buscar|busque|procurar|procure) )?"
     r"(?:(?:todas as|todos os|um|o|as|os|meu|minha|minhas|meus) )?"
     r"(?P<topic>resumo(?: (?:financeiro|dos gastos))?|(?:qual (?:e )?(?:(?:o )?meu |o )?)?saldo(?: planejado)?|gastos|despesas|"
     r"contas em aberto|contas a pagar|quanto (?:eu )?(?:gastei|ja paguei|paguei)|"
@@ -87,6 +87,19 @@ SUMMARY_REQUEST = re.compile(
     r"como (?:esta|anda|fechou) (?:o|meu|esse|este) mes)"
     rf"(?: (?P<period>{PERIOD_PATTERN}))?"
     r"(?: por favor)?"
+)
+EXPENSE_NAME_MARKER = re.compile(
+    r"\s+(?:que\s+(?:(?:est[aã]o|est[aá]|ficaram)\s+)?"
+    r"(?:(?:t[eê]m|tem)\s+(?:o\s+)?(?:nome|descri[cç][aã]o)\s+(?:de|da|do)|"
+    r"(?:contenham|cont[eê]m|mencionam)|"
+    r"com\s+(?:o\s+)?(?:nome|descri[cç][aã]o)\s+(?:de|da|do))|"
+    r"(?:com|pelo|por)\s+(?:o\s+)?(?:nome|descri[cç][aã]o)(?:\s+(?:de|da|do))?|"
+    r"contendo|com)\s+",
+    re.IGNORECASE,
+)
+LOOKUP_PERIOD_END = re.compile(
+    rf"\s+(?=(?:de |do |no |em |para |mes |proximo |este |esse |neste |desse |deste ))"
+    rf"(?P<period>{PERIOD_PATTERN})$"
 )
 EDIT_EXPENSES = re.compile(
     r"(?:(?:quero|preciso|gostaria de) )?(?:editar|alterar) "
@@ -430,6 +443,52 @@ def find_copied_expense(user_id, request, today):
     return due, matches
 
 
+def parse_expense_lookup(content):
+    marker = EXPENSE_NAME_MARKER.search(content)
+    if marker is None:
+        return None
+    prefix = " ".join(telegram_ai.normalize(content[:marker.start()]).split())
+    request = SUMMARY_REQUEST.fullmatch(prefix.removeprefix("/"))
+    if request is None or request["topic"] not in {"despesas", "gastos", "quanto gastei", "quanto eu gastei"}:
+        return None
+
+    term = re.sub(r"\s+por favor[.!?]*$", "", content[marker.end():], flags=re.IGNORECASE)
+    term = " ".join(term.rstrip(".!? ").split())
+    period = request["period"]
+    end = LOOKUP_PERIOD_END.search(telegram_ai.normalize(term))
+    if end and not term.endswith(('"', "”", "'")):
+        # Normalizações comuns mantêm os espaços originais, mas podem expandir letras.
+        # Conte as palavras do período para recortar o nome sem perder a grafia.
+        period = end["period"]
+        term = term.rsplit(" ", len(period.split()))[0]
+    return term.strip(' “”“"\''), period
+
+
+def expense_lookup_panel(user_id, term, month):
+    key = telegram_ai.normalize(term)
+    rows = repos.search_payments_by_description(user_id, key, month)
+    period = f" em {month:%m/%Y}" if month else ""
+    if not rows:
+        return f"Não encontrei despesas{period} com “{term}” no nome.", {"inline_keyboard": []}
+
+    count = rows[0]["match_count"]
+    noun = "despesa" if count == 1 else "despesas"
+    heading = f"{count} {noun}{period} com “{term}” no nome. Total: {brl(rows[0]['match_total'])}."
+    if count > len(rows):
+        heading += f" Mostrando as {len(rows)} mais recentes. Você pode informar o mês para refinar."
+    lines, buttons = [], []
+    for row in rows:
+        title = " ".join(row["description"].split())
+        due = row["due_date"]
+        status = "Pago" if row["paid"] else "Em aberto"
+        lines.append(f"{due:%d/%m/%Y} · {title[:145]} · {brl(row['amount'])}\n{status}")
+        buttons.append([{
+            "text": f"{due:%d/%m} · {title[:32]} · {brl(row['amount'])}",
+            "callback_data": f"edit:{row['id']}",
+        }])
+    return heading + "\n\n" + "\n\n".join(lines), {"inline_keyboard": buttons}
+
+
 def copied_expense_options(rows, due):
     buttons = []
     for row in rows[:7]:
@@ -606,6 +665,18 @@ def process_message(token, bot_id, telegram_id, message):
         text, keyboard = expense_panel(user_id, month, page=page)
         reply(text, reply_markup=keyboard)
 
+    def reply_lookup(term, today, period=None):
+        if not 1 <= len(term) <= 80 or not any(char.isalnum() for char in term):
+            reply("Qual trecho do nome você quer buscar? Por exemplo, “despesas com o nome Nicolly”.")
+            return
+        try:
+            month = summary_month(today, period) if period else None
+        except ValueError as error:
+            reply(str(error))
+            return
+        text, keyboard = expense_lookup_panel(user_id, term, month)
+        reply(text, reply_markup=keyboard)
+
     content = message.get("text")
     if not isinstance(content, str) or not content.strip():
         return
@@ -661,6 +732,11 @@ def process_message(token, bot_id, telegram_id, message):
         reply("De nada! Estou por aqui se precisar.")
         return
 
+    lookup = parse_expense_lookup(content)
+    if lookup is not None:
+        term, period = lookup
+        reply_lookup(term, now.date(), period)
+        return
     pdf_request = EXPENSE_PDF.fullmatch(plain)
     if pdf_request:
         reply_period(now.date(), pdf_request["period"], intent="expense_pdf")
@@ -898,6 +974,22 @@ def process_message(token, bot_id, telegram_id, message):
         return
     if intent == "create_help":
         reply(CREATE_HELP)
+        return
+    if intent == "search_expenses":
+        indexes = result.get("search_tokens")
+        try:
+            term = telegram_ai.text_at(tokens, indexes)
+        except ValueError:
+            reply_lookup("", today)
+            return
+        remaining = " ".join(word for index, word in enumerate(tokens, 1) if index not in indexes)
+        period_text = NON_MONTH_DATES.sub(" ", telegram_ai.normalize(remaining))
+        periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
+        if len(periods) > 1 or (not periods and result.get("period") == "explicit"):
+            reply(CLARIFICATIONS["period"])
+            return
+        period = periods[0] if periods else AI_RELATIVE_PERIODS.get(result.get("period"))
+        reply_lookup(term, today, period)
         return
     if intent in {"summary", "list_expenses", "edit_expenses"}:
         period_text = NON_MONTH_DATES.sub(" ", plain)
