@@ -27,12 +27,15 @@ router.include_router(telegram_link.router)
 logger = logging.getLogger(__name__)
 LOCAL_ZONE = ZoneInfo("America/Sao_Paulo")
 HELP = (
-    "Pode falar comigo do seu jeito. O que você quer fazer hoje?\n\n"
-    "• Consultar o saldo e o que ainda falta pagar.\n"
-    "• Ver despesas de qualquer mês, baixar o PDF ou editar um lançamento.\n"
-    "• Anotar uma compra, à vista ou parcelada.\n\n"
-    "Por exemplo: “Como está meu mês?” ou “Gastei R$ 45,90 no mercado ontem”. "
-    "Antes de salvar, eu te mostro o que entendi para você conferir."
+    "🤖 Bora organizar esse dinheiro antes que ele crie asas? 💸\n\n"
+    "Quer conferir o saldo, investigar para onde foi seu dinheiro ou registrar aquela "
+    "comprinha que você jurou que não faria? 😂\n\n"
+    "É só escolher uma opção abaixo ou me mandar uma mensagem, como:\n\n"
+    "💰 “Como está meu mês?”\n"
+    "🛒 “Gastei R$ 45,90 no mercado ontem.”\n"
+    "💳 “Comprei um celular em 10x.”\n\n"
+    "Antes de registrar qualquer despesa, te mostro tudo para você conferir.\n\n"
+    "Relaxa, aqui a gente organiza suas contas, não julga suas compras! 😎"
 )
 CREATE_HELP = (
     "Me diga o que comprou e quanto gastou. Se quiser, inclua a data, o cartão ou o vencimento.\n\n"
@@ -46,6 +49,10 @@ HELP_REQUEST = re.compile(
     r"o que (?:voce )?(?:tem(?: de opcoes)?|pode fazer(?: por mim)?|consegue fazer|faz)|"
     r"o que da pra fazer(?: por aqui)?|como (?:funciona|uso esse bot))"
     r"(?: por aqui)?(?: por favor)?"
+)
+MENU_RETURN = re.compile(
+    r"(?:volta(?:r)?|retorna(?:r)?)(?: (?:ao|pro|para o))? menu(?: principal)?|"
+    r"menu principal|tchau|ate (?:mais|logo)|por hoje e so|era so isso|so isso"
 )
 CREATE_REQUEST = re.compile(
     r"(?:como (?:eu )?(?:registro|lanco)|(?:(?:quero|preciso) )?(?:registrar|lancar|cadastrar|adicionar))"
@@ -410,6 +417,14 @@ def menu_keyboard(month):
     ]}
 
 
+def send_main_menu(token, chat_id, *, intro=None):
+    text = f"{intro}\n\n{HELP}" if intro else HELP
+    telegram_api(
+        token, "sendMessage", chat_id=chat_id, text=text,
+        reply_markup=menu_keyboard(datetime.now(LOCAL_ZONE).date()),
+    )
+
+
 def link_keyboard(url):
     return {"inline_keyboard": [[{"text": "Vincular minha conta", "url": url}]]}
 
@@ -535,6 +550,7 @@ def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
         rows = [row for row in rows if row["category_id"] == category["id"]]
     if not rows:
         telegram_api(token, "sendMessage", chat_id=chat_id, text=f"Nenhuma despesa em {month:%m/%Y}{qualifier}.")
+        send_main_menu(token, chat_id)
         return
     records = [
         {
@@ -558,6 +574,7 @@ def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
     ).encode()
     body = prefix + pdf + f"\r\n--{boundary}--\r\n".encode()
     telegram_request(token, "sendDocument", body, f"multipart/form-data; boundary={boundary}")
+    send_main_menu(token, chat_id)
 
 
 def find_copied_expense(user_id, request, today):
@@ -917,6 +934,10 @@ def process_message(token, bot_id, telegram_id, message):
     def reply(text, **options):
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, **options)
 
+    def reply_with_menu(text, **options):
+        reply(text, **options)
+        send_main_menu(token, telegram_id)
+
     def reply_period(today, period=None, *, intent="summary"):
         try:
             month = summary_month(today, period)
@@ -924,18 +945,18 @@ def process_message(token, bot_id, telegram_id, message):
             reply(str(error))
             return
         if intent == "summary":
-            reply(summary(user_id, month))
+            reply_with_menu(summary(user_id, month))
             return
         if intent == "expense_pdf":
             send_expenses_pdf(token, telegram_id, user_id, month)
             return
         page = 0 if intent == "edit_expenses" else None
         text, keyboard = expense_panel(user_id, month, page=page)
-        reply(text, reply_markup=keyboard)
+        reply_with_menu(text, reply_markup=keyboard)
 
     def reply_pending(month, *, category=None, total_only=False):
         text, buttons = pending_panel(user_id, month, category=category, total_only=total_only)
-        reply(text, reply_markup=buttons)
+        reply_with_menu(text, reply_markup=buttons)
 
     def reply_lookup(term, today, period=None):
         if not 1 <= len(term) <= 80 or not any(char.isalnum() for char in term):
@@ -947,7 +968,7 @@ def process_message(token, bot_id, telegram_id, message):
             reply(str(error))
             return
         text, keyboard = expense_lookup_panel(user_id, term, month)
-        reply(text, reply_markup=keyboard)
+        reply_with_menu(text, reply_markup=keyboard)
 
     content = message.get("text")
     if not isinstance(content, str) or not content.strip():
@@ -972,7 +993,7 @@ def process_message(token, bot_id, telegram_id, message):
         code = lowered.removeprefix("codigo ").strip()
         if telegram_link.CODE_FORMAT.fullmatch(code):
             if telegram_link.accept_code(bot_id, telegram_id, code):
-                reply("Conta vinculada! Agora você pode pedir um resumo ou enviar uma despesa.")
+                send_main_menu(token, telegram_id, intro="Conta vinculada!")
             else:
                 reply("Código inválido ou vencido. Confira o código ou envie “novo link” para recomeçar.")
             return
@@ -991,17 +1012,17 @@ def process_message(token, bot_id, telegram_id, message):
     keyboard = menu_keyboard(now.date())
     first_name = (message.get("from", {}).get("first_name") or "").strip()
     salutation = f"Olá, {first_name}!" if first_name else "Olá!"
-    if help_requested:
-        reply(HELP, reply_markup=keyboard)
+    if help_requested or MENU_RETURN.fullmatch(account_text):
+        send_main_menu(token, telegram_id)
         return
     if greeting:
-        reply(f"{salutation} Como posso te ajudar hoje?", reply_markup=keyboard)
+        send_main_menu(token, telegram_id, intro=salutation)
         return
     if CREATE_REQUEST.fullmatch(plain):
         reply(CREATE_HELP)
         return
     if THANKS.fullmatch(plain):
-        reply("De nada! Estou por aqui se precisar.")
+        send_main_menu(token, telegram_id, intro="De nada! Estou por aqui se precisar.")
         return
 
     if plain in {"cartao", "cartoes", "meus cartoes"}:
@@ -1101,7 +1122,7 @@ def process_message(token, bot_id, telegram_id, message):
             else:
                 page = 0 if topic in {"despesas", "todas as despesas"} else None
                 text, buttons = expense_panel(user_id, month, page=page, category=category)
-                reply(text, reply_markup=buttons)
+                reply_with_menu(text, reply_markup=buttons)
             return True
         if category_only:
             return False
@@ -1132,7 +1153,7 @@ def process_message(token, bot_id, telegram_id, message):
 
     if lowered.startswith("/"):
         if not reply_local_query():
-            reply(HELP, reply_markup=keyboard)
+            send_main_menu(token, telegram_id)
         return
     selection = COPIED_EXPENSE.fullmatch(content) if len(content) <= 450 else None
     if len(content) > 300 and selection is None:
@@ -1164,7 +1185,7 @@ def process_message(token, bot_id, telegram_id, message):
             ask_category_name(token, telegram_id, user_id)
             return
         if telegram_ai.normalize(provided).strip() in {"cancelar", "cancela", "desistir"}:
-            reply("Tudo bem, deixei o cadastro para depois.")
+            send_main_menu(token, telegram_id, intro="Tudo bem, deixei o cadastro para depois.")
             return
         name = " ".join(provided.strip().strip('“”"').split())
         if not 1 <= len(name) <= 80 or not any(char.isalpha() for char in name):
@@ -1187,7 +1208,7 @@ def process_message(token, bot_id, telegram_id, message):
             }]]}
             reply(text, reply_markup=keyboard)
         else:
-            reply(text)
+            reply_with_menu(text)
         return
 
     if selection:
@@ -1360,13 +1381,13 @@ def process_message(token, bot_id, telegram_id, message):
         reply(text, reply_markup=keyboard)
         return
     if intent == "help":
-        reply(HELP, reply_markup=keyboard)
+        send_main_menu(token, telegram_id)
         return
     if intent == "greeting":
-        reply(f"{salutation} Como posso te ajudar hoje?", reply_markup=keyboard)
+        send_main_menu(token, telegram_id, intro=salutation)
         return
     if intent == "thanks":
-        reply("De nada! Estou por aqui se precisar.")
+        send_main_menu(token, telegram_id, intro="De nada! Estou por aqui se precisar.")
         return
     if intent == "create_help":
         reply(CREATE_HELP)
@@ -1426,11 +1447,11 @@ def process_message(token, bot_id, telegram_id, message):
         elif intent == "expense_pdf":
             send_expenses_pdf(token, telegram_id, user_id, month, category=category)
         elif intent == "summary" and category is None:
-            reply(summary(user_id, month))
+            reply_with_menu(summary(user_id, month))
         else:
             page = 0 if intent == "edit_expenses" else None
             text, buttons = expense_panel(user_id, month, page=page, category=category)
-            reply(text, reply_markup=buttons)
+            reply_with_menu(text, reply_markup=buttons)
         return
     if intent == "search_expenses":
         if reply_local_query(category_only=True):
@@ -1477,7 +1498,7 @@ def process_message(token, bot_id, telegram_id, message):
             reply(CLARIFICATIONS.get(str(reason), CLARIFICATIONS["details"]))
         return
     if intent == "unsupported":
-        reply("Posso consultar, anotar e editar despesas. Para excluir, dar baixa ou lançar receitas, abra o app.")
+        reply_with_menu("Posso consultar, anotar e editar despesas. Para excluir, dar baixa ou lançar receitas, abra o app.")
         return
     if intent != "expense":
         if original and REVISION_INTENT.search(plain):
@@ -1550,6 +1571,8 @@ def process_update(token, update):
             token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
             text=text, reply_markup=keyboard,
         )
+        if data == "account:stay" and telegram_store.linked_user(telegram_id) is not None:
+            send_main_menu(token, telegram_id)
         return
 
     menu_action = MENU_ACTION.fullmatch(callback.get("data") or "")
@@ -1565,6 +1588,8 @@ def process_update(token, update):
         period = date(int(year), int(month), 1)
         text = CREATE_HELP if action == "create" else summary(user_id, period)
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text)
+        if action == "summary":
+            send_main_menu(token, telegram_id)
         return
 
     panel_action = EXPENSE_PANEL_ACTION.fullmatch(callback.get("data") or "")
@@ -1596,6 +1621,8 @@ def process_update(token, update):
             token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
             text=text, reply_markup=keyboard,
         )
+        if action == "expenses":
+            send_main_menu(token, telegram_id)
         return
 
     category_action = re.fullmatch(r"(cats|cat):([0-9]{1,10}):([0-9]{1,10})", callback.get("data") or "")
@@ -1653,6 +1680,7 @@ def process_update(token, update):
         text, buttons = expense_panel(user_id, month, category=category)
         telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, reply_markup=buttons)
+        send_main_menu(token, telegram_id)
         return
 
     match = re.fullmatch(r"(save|cancel|edit|editcat):([0-9]{1,10})", callback.get("data") or "")
@@ -1702,6 +1730,8 @@ def process_update(token, update):
         token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
         text=text, reply_markup={"inline_keyboard": buttons},
     )
+    if result in {"saved", "updated", "cancelled"}:
+        send_main_menu(token, telegram_id)
 
 
 @router.post("/telegram/webhook", include_in_schema=False)
