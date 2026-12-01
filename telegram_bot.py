@@ -249,6 +249,8 @@ DRAFT_RESULTS = {
     "updated": "Alterações salvas. Confira na tela Despesas.",
     "no_edit": "Diga o que você quer corrigir antes de confirmar.",
     "stale_payment": "A despesa mudou desde que você abriu esta prévia. Abra a lista e selecione a despesa novamente.",
+    "stale_group": "As parcelas ou suas categorias mudaram. Reabra a despesa na lista e escolha a categoria novamente.",
+    "reopen_edit": "Abra a despesa novamente para usar a edição atualizada.",
     "cancelled": "Lançamento cancelado.",
     "already_saved": "Essa despesa já foi registrada.",
     "already_cancelled": "Esse lançamento já foi cancelado.",
@@ -757,6 +759,15 @@ def match_category(user_id, expense, message):
     expense["category"] = row["name"] if row else "Sem categoria"
 
 
+def set_expense_category(expense, category):
+    expense.update(category_id=category["id"], category=category["name"])
+    group_categories = expense.get("payment_group_categories", {})
+    if len(group_categories) > 1 and any(value != category["id"] for value in group_categories.values()):
+        expense["apply_group_category"] = True
+    else:
+        expense.pop("apply_group_category", None)
+
+
 def send_draft(token, chat_id, draft):
     if draft is None:
         return
@@ -783,8 +794,14 @@ def send_draft(token, chat_id, draft):
         value = f"{value} ({detail})"
     editing = expense.get("payment_id")
     title = "Editar despesa" if editing else "Confirmar despesa?"
-    if editing and expense.get("payment_installments", 1) > 1:
-        title += " · apenas a parcela selecionada"
+    group_size = len(expense.get("payment_group_categories", {}))
+    category_scope = ""
+    if expense.get("apply_group_category"):
+        category_scope = f"\nCategoria nas {group_size} parcelas da compra."
+    elif group_size > 1:
+        category_scope = "\nSe você trocar a categoria, ela será aplicada a todas as parcelas."
+    if editing and (expense.get("payment_installments") or 1) > 1:
+        title += " · dados da parcela selecionada"
     buttons = [{"text": "Cancelar", "callback_data": f"cancel:{draft['id']}"}]
     if not editing or expense.get("edit_changed"):
         buttons.insert(0, {"text": "Confirmar", "callback_data": f"save:{draft['id']}"})
@@ -795,6 +812,7 @@ def send_draft(token, chat_id, draft):
             f"Valor: {value}\nCategoria: {expense['category']}\n"
             f"Compra: {purchase.strftime('%d/%m/%Y') if purchase else 'Sem data'}\n"
             f"{'Primeiro vencimento' if count > 1 else 'Vencimento'}: {due:%d/%m/%Y}"
+            + category_scope
             + ("\n\nMe diga o que quer mudar, por exemplo “valor 15 e vence dia 10”."
                if editing else "\n\nEstá certo? Toque em Confirmar. Se precisar, me diga o que quer corrigir.")
         ),
@@ -1062,7 +1080,7 @@ def process_message(token, bot_id, telegram_id, message):
             return
         before = original["expense"]
         if category:
-            updated.update(category_id=category["id"], category=category["name"])
+            set_expense_category(updated, category)
         if before == updated:
             reply("A prévia já está com esses dados. O que mais você quer corrigir?")
             return
@@ -1363,10 +1381,11 @@ def process_update(token, update):
         if type(update_id) is not int or update_id <= 0:
             return
         expense = draft["expense"]
-        if expense.get("category_id") == category["id"]:
+        updated = dict(expense)
+        set_expense_category(updated, category)
+        if updated == expense:
             telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa categoria já está selecionada na prévia.")
             return
-        updated = {**expense, "category_id": category["id"], "category": category["name"]}
         if updated.get("payment_id"):
             updated["edit_changed"] = True
         result = telegram_store.replace_draft(user_id, telegram_id, bot_id, -update_id, draft_id, updated)
@@ -1407,7 +1426,12 @@ def process_update(token, update):
     buttons = []
     if receipt:
         due = receipt["due_date"]
-        scope = "Alterações salvas na parcela selecionada." if (receipt["installments"] or 1) > 1 else "Alterações salvas."
+        if total := receipt.get("category_installments"):
+            scope = f"Categoria salva nas {total} parcelas da compra."
+        elif (receipt["installments"] or 1) > 1:
+            scope = "Alterações salvas na parcela selecionada."
+        else:
+            scope = "Alterações salvas."
         text = (
             f"{scope}\n\n{receipt['description']} · {brl(receipt['amount'])}\n"
             f"Categoria: {receipt['category']}\nVencimento: {due:%d/%m/%Y}"
