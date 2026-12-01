@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 import repos
 import telegram_ai
 import telegram_link
+import telegram_payments
 import telegram_store
 from telegram_visual import format_message
 
@@ -127,6 +128,17 @@ CATEGORY_REPORT_REVERSED = re.compile(
     r"(?P<category>.+?) (?P<report>resumo(?: total| financeiro)?|valor total|total|despesas)"
     r"(?P<period> .+)?"
 )
+PAY_REQUEST = re.compile(
+    r"(?:(?:eu )?(?:quero|preciso|gostaria de) )?(?:marcar?|marque|colocar?|coloque|"
+    r"registrar?|registre|dar baixa|de baixa)(?: (?:em|na|no))?"
+    r"(?: (?P<before>.*?))? como pag[oa]s?(?: (?P<after>.+))?"
+)
+PAY_NAMED = re.compile(
+    r"(?:(?:eu )?(?:quero|preciso) )?(?:dar baixa (?:em|na|no)|pagar|paguei)(?: (?P<name>.+))?"
+)
+PAY_GENERIC = re.compile(r"(?:(?:algumas?|minhas|as|uma|a) )?(?:despesas?|contas?|boletos?|lancamentos?)")
+PAY_NAME_PROMPT = re.compile(r"^🔎 Qual despesa você já pagou em (0[1-9]|1[0-2])/([0-9]{4})\?")
+PAY_CONFIRM_ACTION = re.compile(r"pay:(view|confirm):([0-9]{1,19})(?::([a-f0-9]{32}))?")
 PENDING_REQUEST = re.compile(
     rf"(?:{GREETING} )?(?:por favor )?(?:(?:eu )?(?:quero|preciso|queria|gostaria)(?: de)? )?"
     r"(?:(?:pode )?(?:me )?(?:ver|saber|mostrar|mostra|mostre|listar|liste|dizer|diz|diga|"
@@ -179,7 +191,7 @@ LINK_GUIDANCE = (
 )
 MENU_ACTION = re.compile(r"menu:(summary|create):([0-9]{4})(0[1-9]|1[0-2])")
 EXPENSE_PANEL_ACTION = re.compile(
-    r"(expenses|expensepage|expensepdf|expensepending):([0-9]{4})(0[1-9]|1[0-2])"
+    r"(expenses|expensepage|expensepdf|expensepending|expensepay|expensepayname):([0-9]{4})(0[1-9]|1[0-2])"
     r"(?::([0-9]{1,8}))?(?::c([0-9]{1,10}))?"
 )
 EXPENSE_LINE_SEPARATOR = r"[·•|]"
@@ -429,6 +441,7 @@ def menu_keyboard(month):
             {"text": "Anotar despesa", "callback_data": f"menu:create:{period}"},
             {"text": "Editar despesa", "callback_data": f"expensepage:{period}:0"},
         ],
+        [{"text": "Marcar como paga", "callback_data": f"expensepay:{period}:0"}],
         [
             {"text": "Trocar usuário", "callback_data": "account:switch"},
             {"text": "Sair", "callback_data": "account:logout"},
@@ -526,7 +539,7 @@ def expense_panel(user_id, month, *, page=None, category=None):
     )
 
 
-def pending_panel(user_id, month, *, category=None, page=0, total_only=False):
+def pending_panel(user_id, month, *, category=None, page=0, total_only=False, marking=False):
     snapshot = repos.get_month_snapshot(user_id, month.month, month.year)
     rows = [
         row for row in snapshot["rows"]
@@ -554,13 +567,53 @@ def pending_panel(user_id, month, *, category=None, page=0, total_only=False):
     start = page * page_size
     if last_page:
         heading += f"\nPágina {page + 1} de {last_page + 1}"
-    details = "\n\n".join(expense_listing_line(row) for row in rows[start:start + page_size])
+    visible = rows[start:start + page_size]
+    details = "\n\n".join(expense_listing_line(row) for row in visible)
+    action = "expensepay" if marking else "expensepending"
     navigation = [
-        {"text": text, "callback_data": f"expensepending:{period}:{target}{suffix}"}
+        {"text": text, "callback_data": f"{action}:{period}:{target}{suffix}"}
         for text, target in (("Anterior", page - 1), ("Próxima", page + 1))
         if 0 <= target <= last_page
     ]
-    return f"{heading}\n\n{details}", {"inline_keyboard": [navigation] if navigation else []}
+    buttons = [[payment_button(row)] for row in visible] if marking else []
+    if marking:
+        buttons.append([{"text": "Buscar por nome no mês", "callback_data": f"expensepayname:{period}"}])
+    if navigation:
+        buttons.append(navigation)
+    if not marking:
+        buttons.append([{"text": "Marcar como paga", "callback_data": f"expensepay:{period}:{page}{suffix}"}])
+    heading += "\nEscolha a despesa que já pagou." if marking else ""
+    return f"{heading}\n\n{details}", {"inline_keyboard": buttons}
+
+
+def payment_button(row):
+    return {
+        "text": f"{row['due_date']:%d/%m} · {row['description'][:32]} · {brl(row['amount'])}",
+        "callback_data": f"pay:view:{row['id']}",
+    }
+
+
+def ask_payment_name(token, chat_id, month):
+    telegram_api(
+        token, "sendMessage", chat_id=chat_id,
+        text=f"🔎 Qual despesa você já pagou em {month:%m/%Y}? Responda com o nome que aparece no app.",
+        reply_markup={"force_reply": True},
+    )
+
+
+def send_payment_confirmation(token, chat_id, user_id, payment_id):
+    row = telegram_payments.payment_preview(user_id, payment_id)
+    if row is None:
+        text, buttons = "Não encontrei essa despesa na sua conta.", []
+    elif row["paid"]:
+        text, buttons = "Essa despesa já está marcada como paga.", []
+    else:
+        text = f"Marcar como paga?\n\n{expense_listing_line(row)}"
+        buttons = [[
+            {"text": "Confirmar que paguei", "callback_data": f"pay:confirm:{row['id']}:{row['version']}"},
+            {"text": "Voltar às despesas", "callback_data": f"expensepay:{row['due_date']:%Y%m}:0"},
+        ]]
+    telegram_api(token, "sendMessage", chat_id=chat_id, text=text, reply_markup={"inline_keyboard": buttons})
 
 
 def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
@@ -1033,6 +1086,59 @@ def process_message(token, bot_id, telegram_id, message):
         text, keyboard = expense_lookup_panel(user_id, term, month)
         reply_with_menu(text, reply_markup=keyboard)
 
+    def choose_payment(month, name=""):
+        term = category_words(name)
+        if not term:
+            text, buttons = pending_panel(user_id, month, marking=True)
+            reply(text, reply_markup=buttons)
+            if buttons["inline_keyboard"]:
+                ask_payment_name(token, telegram_id, month)
+            return
+        if len(term) > 180:
+            reply("Informe um nome ou trecho mais curto para localizar a despesa.")
+            return
+        rows = repos.get_month_snapshot(user_id, month.month, month.year)["rows"]
+        variants = {term, re.sub(r"^(?:a|o|as|os) ", "", term)}
+        words = [f" {word} " for word in variants if word]
+        matches = [
+            row for row in rows if not row["paid"]
+            and any(word in f" {category_words(row['description'])} " for word in words)
+        ]
+        if not matches:
+            reply(f"Não encontrei despesa em aberto com esse nome em {month:%m/%Y}.")
+        elif len(matches) == 1:
+            send_payment_confirmation(token, telegram_id, user_id, matches[0]["id"])
+        else:
+            buttons = [[payment_button(row)] for row in matches[:8]]
+            buttons.append([{"text": "Ver despesas do mês", "callback_data": f"expensepay:{month:%Y%m}:0"}])
+            reply(f"Encontrei {len(matches)} despesas em aberto em {month:%m/%Y}. Qual você já pagou?",
+                  reply_markup={"inline_keyboard": buttons})
+
+    def payment_intent(phrase):
+        leading = CATEGORY_REPORT_PERIOD_START.fullmatch(phrase)
+        phrase = leading["request"] if leading else phrase
+        status = PAY_REQUEST.fullmatch(phrase)
+        named = PAY_NAMED.fullmatch(phrase)
+        if not status and not named:
+            return False
+        name = " ".join(part for part in (status["before"], status["after"]) if part) if status else named["name"] or ""
+        trailing = LOOKUP_PERIOD_END.search(f" {name}")
+        if trailing:
+            name = f" {name}"[:trailing.start()].strip()
+        if not status and re.search(r"\bpaguei\b", phrase) and re.search(r"\d", name):
+            return False
+        name = re.sub(r"^(?:a|o) (?:despesa|conta|lancamento) (?:de |do |da )?", "", name)
+        try:
+            month = summary_month(now.date(), leading["period"] if leading else trailing["period"] if trailing else None)
+            if leading and trailing and month != summary_month(now.date(), trailing["period"]):
+                reply("Você mencionou dois meses. Qual deles devo usar para localizar a despesa?")
+                return True
+        except ValueError as error:
+            reply(str(error))
+            return True
+        choose_payment(month, "" if PAY_GENERIC.fullmatch(name) else name)
+        return True
+
     content = message.get("text")
     if not isinstance(content, str) or not content.strip():
         return
@@ -1106,6 +1212,19 @@ def process_message(token, bot_id, telegram_id, message):
             "callback_data": f"cardmenu:{row['id']}",
         }] for row in cards]
         reply("Qual cartão você quer consultar neste mês?", reply_markup={"inline_keyboard": keyboard})
+        return
+
+    reference = message.get("reply_to_message") or {}
+    pay_reply = reference.get("text")
+    from_bot = (reference.get("from") or {}).get("id") == bot_id
+    pay_prompt = PAY_NAME_PROMPT.match(pay_reply) if from_bot and isinstance(pay_reply, str) else None
+    if pay_prompt:
+        year = int(pay_prompt[2])
+        if 1900 <= year <= 2199:
+            choose_payment(date(year, int(pay_prompt[1]), 1), content)
+        return
+    editing_field = from_bot and isinstance(pay_reply, str) and pay_reply.startswith("✏️ Alterar ")
+    if not editing_field and payment_intent(plain):
         return
 
     categories = None
@@ -1512,6 +1631,27 @@ def process_message(token, bot_id, telegram_id, message):
     if intent == "create_help":
         reply(CREATE_HELP)
         return
+    if intent == "mark_paid":
+        indexes = result.get("payment_tokens")
+        try:
+            name = telegram_ai.text_at(tokens, indexes) if indexes is not None else ""
+        except ValueError:
+            reply("Qual é o nome da despesa que você já pagou?")
+            return
+        other_words = " ".join(word for i, word in enumerate(tokens, 1) if indexes is None or i not in indexes)
+        period_text = NON_MONTH_DATES.sub(" ", telegram_ai.normalize(other_words))
+        periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
+        model_period = result.get("period")
+        if len(periods) > 1 or (not periods and model_period == "explicit"):
+            reply("Em qual mês devo procurar a despesa?")
+            return
+        try:
+            month = summary_month(today, periods[0] if periods else AI_RELATIVE_PERIODS.get(model_period))
+        except ValueError as error:
+            reply(str(error))
+            return
+        choose_payment(month, name)
+        return
     if intent in {"pending_expenses", "summary", "list_expenses", "edit_expenses", "expense_pdf"}:
         indexes = result.get("category_tokens")
         category = None
@@ -1669,6 +1809,33 @@ def process_update(token, update):
         return
 
     data = callback.get("data") or ""
+    if pay := PAY_CONFIRM_ACTION.fullmatch(data):
+        action, raw_id, version = pay.groups()
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        user_id = telegram_store.linked_user(telegram_id)
+        if user_id is None or (action == "confirm") != bool(version):
+            return
+        if action == "view":
+            send_payment_confirmation(token, telegram_id, user_id, int(raw_id))
+            return
+        status, row = telegram_payments.confirm_paid(
+            user_id, telegram_id, int(raw_id), version, datetime.now(LOCAL_ZONE).date(),
+        )
+        if status == "paid":
+            text = f"✅ Despesa marcada como paga.\n\n{row['description']} · {brl(row['amount'])}\nPagamento registrado em {row['paid_date']:%d/%m/%Y}."
+            buttons = [[{"text": "Marcar outra despesa", "callback_data": f"expensepay:{row['due_date']:%Y%m}:0"}]]
+        else:
+            text = {
+                "already_paid": "Essa despesa já está marcada como paga.",
+                "changed": "A despesa mudou. Abra a lista e confira os dados antes de confirmar.",
+                "missing": "Não encontrei essa despesa na conta vinculada.",
+            }[status]
+            buttons = []
+        telegram_api(token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
+                     text=text, reply_markup={"inline_keyboard": buttons})
+        if status == "paid":
+            send_main_menu(token, telegram_id, compact=True)
+        return
     if data == "category:new":
         user_id = telegram_store.linked_user(telegram_id)
         telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
@@ -1734,6 +1901,9 @@ def process_update(token, update):
         if not 1900 <= int(year) <= 2199:
             return
         period = date(int(year), int(month), 1)
+        if action == "expensepayname":
+            ask_payment_name(token, telegram_id, period)
+            return
         category = None
         if category_id is not None:
             category = next((row for row in repos.list_categories(user_id) if row["id"] == int(category_id)), None)
@@ -1743,8 +1913,10 @@ def process_update(token, update):
         if action == "expensepdf":
             send_expenses_pdf(token, telegram_id, user_id, period, category=category)
             return
-        if action == "expensepending":
-            text, keyboard = pending_panel(user_id, period, page=int(page_text or "0"), category=category)
+        if action in {"expensepending", "expensepay"}:
+            text, keyboard = pending_panel(
+                user_id, period, page=int(page_text or "0"), category=category, marking=action == "expensepay",
+            )
         else:
             page = int(page_text or "0") if action == "expensepage" else None
             text, keyboard = expense_panel(user_id, period, page=page, category=category)

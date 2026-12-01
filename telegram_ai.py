@@ -75,7 +75,7 @@ VOCABULARY = set("""
     este estou fatura fevereiro fiz foi faculdade forma gasto gastos gastei gasolina hoje
     ifood informe internet janeiro julho junho lancamento lancar lanche luz maio marco mercado
     mes mensal minha minhas meu meus mostra mostrar no na nos notas novembro o ontem outubro p
-    paga pagar pagas pago pagos paguei nao pra aberto abertas abertos resta restam quitar quitado quitadas faltando para parcela parcelado parcelar parcelas parte passada
+    paga pagar pagas pago pagos paguei pagou marcar marque marca baixa baixar algumas nao pra aberto abertas abertos resta restam quitar quitado quitadas faltando para parcela parcelado parcelar parcelas parte passada
     passado pendente pendentes periodo pix plano por posto pro proxima proximo qual quanto
     quero r reais real recarga registra registrar restaurante resumo saldo semana setembro
     soma supermercado tem tenho total trabalho transporte tres uber ultima ultimo um uma valor
@@ -95,9 +95,10 @@ VOCABULARY = set("""
     ponto virgula traco hifen letra caractere trecho final inicio substituir substitui somente apenas
 """.split())
 FIELDS = {
-    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "search_expenses", "pending_expenses", "expense_pdf", "revise",
+    "intent": {"type": "string", "enum": ["expense", "summary", "list_expenses", "edit_expenses", "search_expenses", "pending_expenses", "mark_paid", "expense_pdf", "revise",
          "help", "greeting", "thanks", "create_help", "logout", "switch_account", "clarify", "unsupported"]},
     "description_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+    "payment_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "search_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "single_payment": {"type": "boolean"},
@@ -142,8 +143,13 @@ Para consultar contas não pagas, use pending_expenses. Interprete gírias, abre
 Se houver cartão ou categoria, use category_tokens com os índices do nome completo, incluindo PALAVRA
 para nomes mascarados. Não descarte filtros. Para pendências, preserve o mês pedido no campo period
 e use clarify com missing scope para intervalos de dias, várias datas, contas vencidas ou outros filtros não mensais.
-Uma pergunta sobre o que falta pagar é consulta, mesmo com prévia aberta. Pedidos para pagar, marcar
-como pago, excluir, dar baixa ou cadastrar receitas são unsupported.
+Uma pergunta sobre o que falta pagar é consulta, mesmo com prévia aberta. Para registrar que
+uma despesa existente foi paga, use mark_paid. Indique payment_tokens com o nome da despesa,
+sem verbo, artigo inicial ou mês. Ex.: “marcar PALAVRA como paga”. Se a pessoa pedir para marcar
+algumas despesas sem dizer quais, use mark_paid e omita payment_tokens. O mês indicado é o
+período da despesa. O bot apresenta uma confirmação. Para uma compra nova com valor e item,
+use expense. Não trate pedidos negados como mark_paid. Exclusão, cadastrar receitas e executar
+transferências ou pagamentos bancários são unsupported.
 Com prévia aberta, trate como revise apenas correções: “na verdade foi X”, “muda a
 categoria para X”, “vencimento dia X” ou “corrige para 3x”. Se não houver prévia aberta,
 pedidos gerais para editar algo já salvo usam edit_expenses; instruções específicas de
