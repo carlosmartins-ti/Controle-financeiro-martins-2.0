@@ -162,7 +162,7 @@ PENDING_REQUEST = re.compile(
     r"(?P<topic>(?:quanto|o que|que|quais contas|quais despesas|qual valor|qual o valor) "
     r"(?:(?:eu|me) )?(?:ainda )?(?:falta(?:m)? (?:ainda )?(?:(?:para|pra|p|a) (?:eu )?)?pagar?|"
     r"(?:tenho|tem|preciso) (?:para |pra |a |de )?pagar?|nao paguei|(?:esta|ta|ficou) (?:em aberto|pendente))|"
-    r"(?:contas|despesas|pagamentos|boletos)(?: (?:que )?(?:ainda )?(?:estao|ficaram))? (?:em aberto|pendentes|a pagar|pra pagar|para pagar|nao pagos|nao pagas)|"
+    r"(?:contas|despesas|pagamentos|boletos)(?: (?:que )?(?:ainda )?(?:estao|ficaram))? (?:em abert[oa]s?|pendentes?|a pagar|pra pagar|para pagar|nao pag[oa]s?)|"
     r"(?:o )?(?:valor|total) (?:em aberto|pendente|a pagar)|"
     r"(?:tem|tenho|ha) (?:alguma |algo )?(?:contas? |despesas? )?(?:em aberto|pendente|a pagar)|"
     r"pendencias)"
@@ -173,6 +173,11 @@ PENDING_CATEGORY = re.compile(
     r"(?P<name>.+)"
 )
 PENDING_PERIOD = re.compile(rf"(?P<period>{PERIOD_PATTERN})")
+PENDING_STATUS = re.compile(
+    r"\b(?:(?:que )?(?:ainda )?(?:esta|estao|ficou|ficaram) )?"
+    r"(?:em abert[oa]s?|pendentes?|n[aã]o pag[oa]s?|(?:a|pra|para) pagar?)\b",
+    re.IGNORECASE,
+)
 CATEGORY_FILTER_MARKER = re.compile(r"\b(?:cartao|categoria)\b")
 EDIT_EXPENSES = re.compile(
     r"(?:(?:quero|preciso|gostaria de) )?(?:editar|alterar|corrigir|ajustar) "
@@ -773,16 +778,17 @@ def parse_expense_lookup(content):
     return term.strip(' “”“"\''), period
 
 
-def expense_lookup_panel(user_id, term, month):
+def expense_lookup_panel(user_id, term, month, *, pending_only=False):
     key = telegram_ai.normalize(term)
-    rows = repos.search_payments_by_description(user_id, key, month)
+    rows = repos.search_payments_by_description(user_id, key, month, pending_only=pending_only)
     period = f" em {month:%m/%Y}" if month else ""
+    status = " em aberto" if pending_only else ""
     if not rows:
-        return f"Não encontrei despesas{period} com “{term}” no nome.", {"inline_keyboard": []}
+        return f"Não encontrei despesas{status}{period} com “{term}” no nome.", {"inline_keyboard": []}
 
     count = rows[0]["match_count"]
     noun = "despesa" if count == 1 else "despesas"
-    heading = f"{count} {noun}{period} com “{term}” no nome. Total: {brl(rows[0]['match_total'])}."
+    heading = f"{count} {noun}{status}{period} com “{term}” no nome. Total: {brl(rows[0]['match_total'])}."
     if count > len(rows):
         heading += f" Mostrando as {len(rows)} mais recentes. Você pode informar o mês para refinar."
     lines, buttons = [], []
@@ -1169,7 +1175,7 @@ def process_message(token, bot_id, telegram_id, message, *, update_id=None):
         text, buttons = pending_panel(user_id, month, category=category, total_only=total_only)
         reply_report(text, month, category=category, pending_only=True, keyboard=buttons)
 
-    def reply_lookup(term, today, period=None):
+    def reply_lookup(term, today, period=None, *, pending_only=False):
         if not 1 <= len(term) <= 80 or not any(char.isalnum() for char in term):
             reply("Qual trecho do nome você quer buscar? Por exemplo, “despesas com o nome Nicolly”.")
             return
@@ -1178,7 +1184,7 @@ def process_message(token, bot_id, telegram_id, message, *, update_id=None):
         except ValueError as error:
             reply(str(error))
             return
-        text, keyboard = expense_lookup_panel(user_id, term, month)
+        text, keyboard = expense_lookup_panel(user_id, term, month, pending_only=pending_only)
         reply_with_menu(text, reply_markup=keyboard)
 
     def choose_payment(month, name=""):
@@ -1448,6 +1454,44 @@ def process_message(token, bot_id, telegram_id, message, *, update_id=None):
             intent = "list_expenses" if general["topic"] in {"despesas", "gastos"} else "summary"
         total_only = bool(pending and pending["topic"].startswith(("quanto ", "qual ", "valor ", "total ")))
         send_excluded_report(month, name, intent, total_only=total_only)
+        return True
+
+    def reply_pending_lookup():
+        if not PENDING_STATUS.search(plain):
+            return False
+        query = " ".join(PENDING_STATUS.sub(" ", plain).split()).removesuffix(" por favor")
+        leading = CATEGORY_REPORT_PERIOD_START.fullmatch(query)
+        if leading:
+            query = leading["request"]
+
+        lookup = parse_expense_lookup(query)
+        if lookup:
+            name, period = lookup
+        else:
+            query = re.sub(r"\bdespesa\b", "despesas", query)
+            report = CATEGORY_REPORT.fullmatch(query)
+            if not report or not any(word in report["topic"] for word in ("despesas", "gastos")):
+                return False
+            name = report["category"]
+            end = LOOKUP_PERIOD_END.search(name)
+            period = end["period"] if end else None
+            if end:
+                name = name[:end.start()]
+            if (CATEGORY_FILTER_MARKER.match(name) or PENDING_PERIOD.fullmatch(name)
+                    or category_for_change(user_id, name, categories=report_categories())):
+                return False
+
+        if not name:
+            return False
+        if leading and period:
+            try:
+                if summary_month(now.date(), leading["period"]) != summary_month(now.date(), period):
+                    reply("Você mencionou dois meses. Qual deles devo consultar?")
+                    return True
+            except ValueError as error:
+                reply(str(error))
+                return True
+        reply_lookup(name, now.date(), leading["period"] if leading else period, pending_only=True)
         return True
 
     def reply_local_query(*, pending_only=False, category_only=False):
@@ -1810,7 +1854,7 @@ def process_message(token, bot_id, telegram_id, message, *, update_id=None):
             model_error = error
             logger.warning("Gemini indisponível%s", " por limite de requisições" if error.quota else "")
     if result is None:
-        if reply_local_exclusion() or reply_local_query() or reply_local_write():
+        if reply_local_exclusion() or reply_pending_lookup() or reply_local_query() or reply_local_write():
             return
         if model_error:
             reply("A interpretação por IA está indisponível agora. Pode tentar de novo em instantes.",
@@ -1821,6 +1865,9 @@ def process_message(token, bot_id, telegram_id, message, *, update_id=None):
 
     intent = result.get("intent")
     if reply_local_exclusion():
+        return
+    if intent in {"pending_expenses", "search_expenses", "list_expenses", "summary", "clarify", "unsupported",
+                  "help", "expense", "revise"} and reply_pending_lookup():
         return
     if intent in {"unsupported", "clarify", "help", "expense", "revise"} and reply_local_query():
         return
@@ -1973,7 +2020,10 @@ def process_message(token, bot_id, telegram_id, message, *, update_id=None):
             reply(CLARIFICATIONS["period"])
             return
         period = periods[0] if periods else AI_RELATIVE_PERIODS.get(result.get("period"))
-        reply_lookup(term, today, period)
+        search_pending = result.get("search_pending_only") is True or bool(PENDING_STATUS.search(content))
+        if search_pending:
+            term = " ".join(PENDING_STATUS.sub(" ", term).split())
+        reply_lookup(term, today, period, pending_only=search_pending)
         return
     if intent == "revise":
         if original is None:

@@ -386,9 +386,10 @@ def list_payments(user_id, month, year):
     return rows
 
 
-def search_payments_by_description(user_id, term, month=None):
+def search_payments_by_description(user_id, term, month=None, *, pending_only=False):
     """Busca por trecho do nome na conta, incluindo total e quantidade do filtro."""
     period_sql = "AND p.month = %s AND p.year = %s" if month else ""
+    status_sql = "AND NOT COALESCE(p.paid, FALSE)" if pending_only else ""
     params = (user_id, term, month.month, month.year) if month else (user_id, term)
     conn = get_connection()
     try:
@@ -403,6 +404,7 @@ def search_payments_by_description(user_id, term, month=None):
                   AND strpos(translate(lower(p.description),
                         'áàâãäéèêëíìîïóòôõöúùûüçñ', 'aaaaaeeeeiiiiooooouuuucn'), %s) > 0
                   {period_sql}
+                  {status_sql}
                 ORDER BY p.due_date DESC, p.id DESC
                 LIMIT 8
                 """,

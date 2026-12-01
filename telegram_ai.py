@@ -75,7 +75,7 @@ VOCABULARY = set("""
     este estou fatura fevereiro fiz foi faculdade forma gasto gastos gastei gasolina hoje
     ifood informe internet janeiro julho junho lancamento lancar lanche luz maio marco mercado
     mes mensal minha minhas meu meus mostra mostrar no na nos notas novembro o ontem outubro p
-    paga pagar pagas pago pagos paguei pagou marcar marque marca baixa baixar algumas nao pra aberto abertas abertos resta restam quitar quitado quitadas faltando para parcela parcelado parcelar parcelas parte passada
+    paga pagar pagas pago pagos paguei pagou marcar marque marca baixa baixar algumas nao pra aberto aberta abertas abertos resta restam quitar quitado quitadas faltando para parcela parcelado parcelar parcelas parte passada
     sem exceto tirando considerar incluir desconsiderar passado pendente pendentes periodo pix plano por posto pro proxima proximo qual quanto
     quero r reais real recarga registra registrar restaurante resumo saldo semana setembro
     soma supermercado tem tenho total trabalho transporte tres uber ultima ultimo um uma valor
@@ -105,6 +105,7 @@ FIELDS = {
     "category_tokens": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
     "single_payment": {"type": "boolean"},
     "pending_total_only": {"type": "boolean"},
+    "search_pending_only": {"type": "boolean"},
     "amount_token": {"type": "integer"},
     "installments_token": {"type": "integer"},
     "parcel_type": {"type": "string", "enum": ["total", "unit"]},
@@ -143,7 +144,13 @@ Em consultas, “sem”, “exceto” ou “sem considerar” um cartão ou cate
 essa categoria do resultado. Use exclude_category_tokens com os índices do nome e não
 category_tokens. “Resumo de despesas sem a categoria de cartão PALAVRA” usa summary
 com exclude_category_tokens. Esse filtro não altera as despesas cadastradas.
-Para consultar contas não pagas, use pending_expenses. Interprete gírias, abreviações e erros de digitação pelo contexto.
+Para consultar contas não pagas, interprete gírias, abreviações e erros de digitação pelo contexto.
+Se a consulta combinar um trecho do nome da despesa (pessoa, item ou loja) e situação em aberto,
+use search_expenses com search_pending_only true. Em search_tokens, inclua só o trecho do nome.
+“Em aberta”, “em abertas”, “pendentes” e “não pagas” indicam a situação, mesmo antes do nome.
+Exemplos: “quero as despesas em abertas do PALAVRA” e “qual valor da despesa do PALAVRA em aberta”.
+Em ambos, use somente PALAVRA no filtro de nome. Sem indicação de mês, consulte todos os meses.
+Para consultar contas em aberto em geral ou de um cartão ou categoria, use pending_expenses.
 “O que falta para eu paga”, “me diz o que ainda tenho que quitar” e “quais contas seguem em aberto” pedem a lista.
 “Quanto resta quitar?” pede o total: use pending_total_only true só quando a pergunta pedir um valor.
 Se houver cartão ou categoria, use category_tokens com os índices do nome completo, incluindo PALAVRA
