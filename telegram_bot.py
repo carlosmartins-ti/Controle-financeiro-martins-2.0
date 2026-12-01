@@ -20,6 +20,7 @@ import repos
 import telegram_ai
 import telegram_link
 import telegram_store
+from telegram_visual import format_message
 
 
 router = APIRouter()
@@ -307,6 +308,10 @@ class TelegramUnavailable(Exception):
 
 
 def telegram_api(token, method, **payload):
+    if method in {"sendMessage", "editMessageText"} and not payload.get("parse_mode") and not payload.get("entities"):
+        formatted = format_message(payload.get("text"))
+        if formatted is not None and len(formatted) < 4096:
+            payload.update(text=formatted, parse_mode="HTML")
     return telegram_request(token, method, json.dumps(payload).encode(), "application/json")
 
 
@@ -417,8 +422,11 @@ def menu_keyboard(month):
     ]}
 
 
-def send_main_menu(token, chat_id, *, intro=None):
-    text = f"{intro}\n\n{HELP}" if intro else HELP
+def send_main_menu(token, chat_id, *, intro=None, compact=True):
+    if compact and intro is None:
+        text = "✨ De volta ao menu! O que vamos organizar agora?"
+    else:
+        text = f"{intro}\n\n{HELP}" if intro else HELP
     telegram_api(
         token, "sendMessage", chat_id=chat_id, text=text,
         reply_markup=menu_keyboard(datetime.now(LOCAL_ZONE).date()),
@@ -550,7 +558,7 @@ def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
         rows = [row for row in rows if row["category_id"] == category["id"]]
     if not rows:
         telegram_api(token, "sendMessage", chat_id=chat_id, text=f"Nenhuma despesa em {month:%m/%Y}{qualifier}.")
-        send_main_menu(token, chat_id)
+        send_main_menu(token, chat_id, compact=True)
         return
     records = [
         {
@@ -574,7 +582,7 @@ def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
     ).encode()
     body = prefix + pdf + f"\r\n--{boundary}--\r\n".encode()
     telegram_request(token, "sendDocument", body, f"multipart/form-data; boundary={boundary}")
-    send_main_menu(token, chat_id)
+    send_main_menu(token, chat_id, compact=True)
 
 
 def find_copied_expense(user_id, request, today):
@@ -936,7 +944,7 @@ def process_message(token, bot_id, telegram_id, message):
 
     def reply_with_menu(text, **options):
         reply(text, **options)
-        send_main_menu(token, telegram_id)
+        send_main_menu(token, telegram_id, compact=True)
 
     def reply_period(today, period=None, *, intent="summary"):
         try:
@@ -1013,7 +1021,7 @@ def process_message(token, bot_id, telegram_id, message):
     first_name = (message.get("from", {}).get("first_name") or "").strip()
     salutation = f"Olá, {first_name}!" if first_name else "Olá!"
     if help_requested or MENU_RETURN.fullmatch(account_text):
-        send_main_menu(token, telegram_id)
+        send_main_menu(token, telegram_id, compact=False)
         return
     if greeting:
         send_main_menu(token, telegram_id, intro=salutation)
@@ -1153,7 +1161,7 @@ def process_message(token, bot_id, telegram_id, message):
 
     if lowered.startswith("/"):
         if not reply_local_query():
-            send_main_menu(token, telegram_id)
+            send_main_menu(token, telegram_id, compact=False)
         return
     selection = COPIED_EXPENSE.fullmatch(content) if len(content) <= 450 else None
     if len(content) > 300 and selection is None:
@@ -1296,6 +1304,10 @@ def process_message(token, bot_id, telegram_id, message):
     today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
 
     date_change = COMBINED_DATE_CHANGE.fullmatch(content)
+    date_only = (
+        telegram_ai.DATE_FIELD.search(content) is not None
+        and not re.sub(r"\be\b|[\s,;.!]+", "", telegram_ai.DATE_FIELD.sub(" ", content), flags=re.IGNORECASE)
+    )
 
     def reply_local_write():
         clauses = EDIT_FIELD_SEPARATOR.split(content)
@@ -1344,6 +1356,22 @@ def process_message(token, bot_id, telegram_id, message):
 
         return False
 
+    if date_only:
+        original = revision_target()
+        if original is None:
+            reply("Abra a prévia ou indique qual despesa quer corrigir.")
+            return
+        current = original["expense"]
+        try:
+            fields = telegram_ai.expense_date_fields(content)
+            current_purchase = date.fromisoformat(current["purchase_date"]) if current.get("purchase_date") else None
+            new_dates = telegram_ai.resolve_expense_dates(fields, today, purchase_date=current_purchase)
+        except ValueError as error:
+            reply(str(error))
+            return
+        apply_revision(original, {**current, **{key: value.isoformat() for key, value in new_dates.items()}})
+        return
+
     original = revision_target()
     key = os.getenv("GEMINI_API_KEY", "").strip()
     model_error = None
@@ -1367,11 +1395,12 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     intent = result.get("intent")
-    if date_change and reply_local_write():
-        return
     if intent in {"unsupported", "clarify", "help", "expense", "revise"} and reply_local_query():
         return
-    if intent == "clarify" and result.get("missing") != "scope" and reply_local_write():
+    if (
+        intent == "clarify" and result.get("missing") != "scope"
+        or intent == "unsupported" and telegram_ai.DATE_FIELD.search(content)
+    ) and reply_local_write():
         return
     if intent in {"summary", "list_expenses"} and reply_local_query(pending_only=True):
         return
@@ -1381,7 +1410,7 @@ def process_message(token, bot_id, telegram_id, message):
         reply(text, reply_markup=keyboard)
         return
     if intent == "help":
-        send_main_menu(token, telegram_id)
+        send_main_menu(token, telegram_id, compact=False)
         return
     if intent == "greeting":
         send_main_menu(token, telegram_id, intro=salutation)
@@ -1508,7 +1537,18 @@ def process_message(token, bot_id, telegram_id, message):
                   reply_markup=keyboard)
         return
     try:
-        expense = telegram_ai.expense_from_result(result, tokens, today)
+        written_dates = telegram_ai.expense_date_fields(content)
+        if written_dates:
+            try:
+                telegram_ai.resolve_expense_dates(written_dates, today)
+            except ValueError as error:
+                reply(str(error))
+                return
+        expense = telegram_ai.expense_from_result(result, tokens, today, written_dates=written_dates)
+        if written_dates:
+            local_expense = telegram_ai.quick_expense(content, today)
+            if local_expense is not None:
+                expense["description"] = local_expense["description"]
     except (ValueError, TypeError, OverflowError):
         reply(
             "Revise o valor, as parcelas e as datas e reenvie a despesa. "
@@ -1589,7 +1629,7 @@ def process_update(token, update):
         text = CREATE_HELP if action == "create" else summary(user_id, period)
         telegram_api(token, "sendMessage", chat_id=telegram_id, text=text)
         if action == "summary":
-            send_main_menu(token, telegram_id)
+            send_main_menu(token, telegram_id, compact=True)
         return
 
     panel_action = EXPENSE_PANEL_ACTION.fullmatch(callback.get("data") or "")
@@ -1622,7 +1662,7 @@ def process_update(token, update):
             text=text, reply_markup=keyboard,
         )
         if action == "expenses":
-            send_main_menu(token, telegram_id)
+            send_main_menu(token, telegram_id, compact=True)
         return
 
     category_action = re.fullmatch(r"(cats|cat):([0-9]{1,10}):([0-9]{1,10})", callback.get("data") or "")
@@ -1731,7 +1771,7 @@ def process_update(token, update):
         text=text, reply_markup={"inline_keyboard": buttons},
     )
     if result in {"saved", "updated", "cancelled"}:
-        send_main_menu(token, telegram_id)
+        send_main_menu(token, telegram_id, compact=True)
 
 
 @router.post("/telegram/webhook", include_in_schema=False)

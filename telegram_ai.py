@@ -53,11 +53,15 @@ QUICK_EXPENSE = re.compile(
     r"(?:[,:;]?\s+(?P<details>[^\n]+))?",
     re.IGNORECASE,
 )
+DATE_LABEL = r"venc(?:imento|e)?|data\s+(?:da\s+)?compra|comprad[oa]\s+em|compra(?:\s+em)?"
+LABELED_DATE = rf"(?:[0-9]{{1,2}}/[0-9]{{4}}(?![0-9/])|{DATE_PATTERN})(?![\w/])"
 DATE_FIELD = re.compile(
-    r"\b(?P<label>venc(?:imento|e)?|data (?:da )?compra|comprad[oa] em|compra em)"
-    rf"\.?\s*:?\s*(?P<date>{DATE_PATTERN})(?![\w/])",
+    rf"\b(?P<label>{DATE_LABEL})\b\.?\s*[:=]?\s*(?:dia\s+)?(?P<date>{LABELED_DATE})"
+    rf"|\b(?P<reverse_date>{LABELED_DATE})\s+(?:e\s+a\s+)?(?P<reverse_label>{DATE_LABEL})\b",
     re.IGNORECASE,
 )
+MONTH_WITHOUT_DAY = re.compile(r"(?:0?[1-9]|1[0-2])/[0-9]{4}")
+SHORT_DATE = re.compile(r"(?P<day>[0-9]{1,2})/(?P<month>[0-9]{1,2})")
 CARD_FIELD = re.compile(r"\s+(?:(?:no|pelo|com|via) )?cart[aã]o\s+(.+)$", re.IGNORECASE)
 CATEGORIES = (
     "Aluguel", "Condomínio", "Água", "Luz", "Internet", "Plano celular",
@@ -243,7 +247,10 @@ def suggested_expense_name(message, description, category):
             raise ValueError("Use um nome de até 180 caracteres para a despesa.")
         return name
 
-    candidate = expense_item_from_message(message)
+    name_text = DATE_FIELD.sub(" ", message).strip(" ,;.")
+    if name_text != message:
+        name_text = re.sub(r"\s+e$", "", name_text, flags=re.IGNORECASE)
+    candidate = expense_item_from_message(name_text)
     if normalize(candidate) in GENERIC_NAMES:
         candidate = ""
     description = " ".join(description.split()).strip(" ,:;.-")
@@ -369,6 +376,54 @@ def extract_date(reference, tokens, today, *, future=False):
     return result
 
 
+def expense_date_fields(message):
+    """Return explicitly labeled dates, preserving which date belongs to each field."""
+    dates = {}
+    for match in DATE_FIELD.finditer(message):
+        label = match["label"] or match["reverse_label"]
+        key = "due_date" if label.casefold().startswith("venc") else "purchase_date"
+        raw = match["date"] or match["reverse_date"]
+        if key in dates:
+            raise ValueError("Informe apenas uma data de compra e um vencimento.")
+        dates[key] = raw
+    return dates
+
+
+def resolve_expense_dates(fields, today, *, purchase_date=None):
+    dates = {}
+    for key in ("purchase_date", "due_date"):
+        if key not in fields:
+            continue
+        raw = fields[key]
+        is_due = key == "due_date"
+        label = "vencimento" if is_due else "compra"
+        if MONTH_WITHOUT_DAY.fullmatch(raw):
+            raise ValueError(f"Qual é o dia do {label} em {raw}? Use DD/MM/AAAA.")
+        reference = (dates.get("purchase_date") or purchase_date or today) if is_due else today
+        try:
+            if match := SHORT_DATE.fullmatch(raw):
+                month_day = (int(match["month"]), int(match["day"]))
+                reference_day = (reference.month, reference.day)
+                year = reference.year
+                if is_due and month_day < reference_day:
+                    year += 1
+                elif not is_due and month_day > reference_day:
+                    year -= 1
+                value = date(year, *month_day)
+            else:
+                value = extract_date("1", [raw], reference, future=is_due)
+            if not 1900 <= value.year <= 2199:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"A data de {label} ({raw}) não é válida. Confira e envie novamente.") from None
+        dates[key] = value
+
+    purchase = dates.get("purchase_date", purchase_date)
+    if purchase and "due_date" in dates and dates["due_date"] < purchase:
+        raise ValueError("O vencimento informado é anterior à compra. Confira as datas.")
+    return dates
+
+
 def quick_expense(message, today):
     """Lê anotações simples com valor explícito, item e datas rotuladas."""
     marked = list(MARKED_MONEY.finditer(message))
@@ -391,7 +446,7 @@ def quick_expense(message, today):
     description = re.sub(r"\s+(?:no|na|pelo|pela|com|via)$", "", description.strip(" ,;."), flags=re.IGNORECASE)
     if fields:
         remainder = DATE_FIELD.sub("", details[fields[0].start():]).strip(" ,;.")
-        if remainder:
+        if remainder and not re.fullmatch(r"(?:e\s*)+", remainder):
             return None
     card = CARD_FIELD.search(description)
     if card:
@@ -404,16 +459,9 @@ def quick_expense(message, today):
     if len(description) > 180:
         return None
 
-    dates = {}
-    for field in fields:
-        key = "due_date" if field["label"].casefold().startswith("venc") else "purchase_date"
-        if key in dates:
-            raise ValueError("Informe uma data de compra e um vencimento por despesa.")
-        dates[key] = field["date"]
-    purchase = extract_date("1", [dates["purchase_date"]], today) if "purchase_date" in dates else today
-    due = extract_date("1", [dates["due_date"]], today, future=True) if "due_date" in dates else purchase
-    if not 1900 <= purchase.year <= 2199 or not 1900 <= due.year <= 2199:
-        raise ValueError("Informe o ano da compra e do vencimento com quatro dígitos.")
+    dates = resolve_expense_dates(expense_date_fields(details), today)
+    purchase = dates.get("purchase_date", today)
+    due = dates.get("due_date", purchase)
     amount = money_at([match["amount"]], 1)
     return {
         "description": description, "amount": str(amount),
@@ -423,7 +471,7 @@ def quick_expense(message, today):
     }
 
 
-def expense_from_result(result, tokens, today):
+def expense_from_result(result, tokens, today, *, written_dates=None):
     amount = money_at(tokens, result.get("amount_token"))
     category = result.get("category", "Outros")
     if category not in CATEGORIES:
@@ -447,8 +495,15 @@ def expense_from_result(result, tokens, today):
 
     purchase_ref = result.get("purchase_date")
     due_ref = result.get("due_date")
-    purchase = extract_date(purchase_ref, tokens, today) if purchase_ref else today
-    due = extract_date(due_ref, tokens, today, future=True) if due_ref else purchase
+    dates = resolve_expense_dates(written_dates or {}, today)
+    purchase = dates.get("purchase_date")
+    if purchase is None:
+        purchase = extract_date(purchase_ref, tokens, today) if purchase_ref else today
+    due = dates.get("due_date")
+    if due is None:
+        due = extract_date(due_ref, tokens, today, future=True) if due_ref else purchase
+    if "due_date" in dates and due < purchase:
+        raise ValueError("O vencimento informado é anterior à compra. Confira as datas.")
     if not 1900 <= purchase.year <= 2199 or not 1900 <= due.year <= 2199:
         raise ValueError("Ano fora do intervalo permitido.")
     return {
