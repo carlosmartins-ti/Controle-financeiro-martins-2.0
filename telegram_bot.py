@@ -921,6 +921,21 @@ def process_message(token, bot_id, telegram_id, message):
         reply("De nada! Estou por aqui se precisar.")
         return
 
+    if plain in {"cartao", "cartoes", "meus cartoes"}:
+        cards = [
+            row for row in repos.list_categories(user_id)
+            if re.match(r"^cartao\b", telegram_ai.normalize(row["name"]))
+        ]
+        if not cards:
+            reply("Ainda não encontrei categorias de cartão na sua conta.")
+            return
+        keyboard = [[{
+            "text": row["name"],
+            "callback_data": f"cardmenu:{row['id']}",
+        }] for row in cards]
+        reply("Qual cartão você quer consultar neste mês?", reply_markup={"inline_keyboard": keyboard})
+        return
+
     leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
     category_text = leading_period["request"] if leading_period else plain
     category_report = CATEGORY_REPORT.fullmatch(category_text.removesuffix(" por favor"))
@@ -1409,6 +1424,25 @@ def process_update(token, update):
             send_draft(token, telegram_id, result)
         else:
             telegram_api(token, "sendMessage", chat_id=telegram_id, text="Essa prévia foi alterada ou expirou.")
+        return
+
+    card = re.fullmatch(r"cardmenu:([0-9]{1,10})", callback.get("data") or "")
+    if card:
+        user_id = telegram_store.linked_user(telegram_id)
+        if user_id is None:
+            telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"],
+                         text="Vincule sua conta para consultar seus cartões.")
+            return
+        category = next((row for row in repos.list_categories(user_id)
+                         if row["id"] == int(card[1])), None)
+        if category is None:
+            telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"],
+                         text="Esse cartão não está disponível na sua conta.")
+            return
+        month = datetime.now(LOCAL_ZONE).date().replace(day=1)
+        text, buttons = expense_panel(user_id, month, category=category)
+        telegram_api(token, "answerCallbackQuery", callback_query_id=callback["id"])
+        telegram_api(token, "sendMessage", chat_id=telegram_id, text=text, reply_markup=buttons)
         return
 
     match = re.fullmatch(r"(save|cancel|edit|editcat):([0-9]{1,10})", callback.get("data") or "")
