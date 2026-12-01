@@ -114,6 +114,25 @@ CATEGORY_REPORT = re.compile(
     r"(?:(?:de|da|do|no|na|em|com|por) )?(?:meu |minha )?"
     r"(?P<category>(?:cartao|categoria)\b(?: .+)?|bb(?: .+)?|itau(?: .+)?|banco do brasil(?: .+)?)(?: por favor)?"
 )
+PENDING_REQUEST = re.compile(
+    rf"(?:{GREETING} )?(?:por favor )?(?:(?:eu )?(?:quero|preciso|queria|gostaria)(?: de)? )?"
+    r"(?:(?:pode )?(?:me )?(?:ver|saber|mostrar|mostra|mostre|listar|liste|dizer|diz|diga|"
+    r"consultar|conferir|mandar|manda|enviar|passa|passar) )?"
+    r"(?:(?:quais(?: sao)?|veja) )?(?:(?:as|minhas|os|meus|todas as|todos os) )?"
+    r"(?P<topic>(?:quanto|o que|que|quais contas|quais despesas|qual valor|qual o valor) "
+    r"(?:(?:eu|me) )?(?:ainda )?(?:falta(?:m)? (?:ainda )?(?:(?:para|pra|p|a) (?:eu )?)?pagar|"
+    r"(?:tenho|tem|preciso) (?:para |pra |a |de )?pagar|nao paguei|(?:esta|ta|ficou) (?:em aberto|pendente))|"
+    r"(?:contas|despesas|pagamentos|boletos)(?: (?:que )?(?:ainda )?(?:estao|ficaram))? (?:em aberto|pendentes|a pagar|pra pagar|para pagar|nao pagos|nao pagas)|"
+    r"(?:o )?(?:valor|total) (?:em aberto|pendente|a pagar)|"
+    r"(?:tem|tenho|ha) (?:alguma |algo )?(?:contas? |despesas? )?(?:em aberto|pendente|a pagar)|"
+    r"pendencias)"
+    r"(?: (?P<scope>.+))?"
+)
+PENDING_CATEGORY = re.compile(
+    r"(?:(?:de|da|do|no|na|em|com|por) )?(?:meu |minha )?"
+    r"(?P<name>(?:cartao|categoria) [a-z0-9].*|bb|itau|banco do brasil)"
+)
+PENDING_PERIOD = re.compile(rf"(?P<period>{PERIOD_PATTERN})")
 CATEGORY_FILTER_MARKER = re.compile(r"\b(?:cartao|categoria|bb|banco do brasil|itau)\b")
 EDIT_EXPENSES = re.compile(
     r"(?:(?:quero|preciso|gostaria de) )?(?:editar|alterar|corrigir|ajustar) "
@@ -147,7 +166,7 @@ LINK_GUIDANCE = (
 )
 MENU_ACTION = re.compile(r"menu:(summary|create):([0-9]{4})(0[1-9]|1[0-2])")
 EXPENSE_PANEL_ACTION = re.compile(
-    r"(expenses|expensepage|expensepdf):([0-9]{4})(0[1-9]|1[0-2])"
+    r"(expenses|expensepage|expensepdf|expensepending):([0-9]{4})(0[1-9]|1[0-2])"
     r"(?::([0-9]{1,8}))?(?::c([0-9]{1,10}))?"
 )
 EXPENSE_LINE_SEPARATOR = r"[·•|]"
@@ -456,6 +475,43 @@ def expense_panel(user_id, month, *, page=None, category=None):
         + "\n\n".join(lines),
         {"inline_keyboard": keyboard},
     )
+
+
+def pending_panel(user_id, month, *, category=None, page=0, total_only=False):
+    snapshot = repos.get_month_snapshot(user_id, month.month, month.year)
+    rows = [
+        row for row in snapshot["rows"]
+        if not row["paid"] and (category is None or row["category_id"] == category["id"])
+    ]
+    rows.sort(key=lambda row: (row["due_date"], row["id"]))
+    label = f"{month:%m/%Y}" + (f" · {category['name']}" if category else "")
+    if not rows:
+        return f"Nenhuma despesa em aberto em {label}.", {"inline_keyboard": []}
+
+    period = month.strftime("%Y%m")
+    suffix = f":c{category['id']}" if category else ""
+    total = sum((row["amount"] for row in rows), Decimal("0.00"))
+    count = len(rows)
+    noun = "despesa" if count == 1 else "despesas"
+    heading = f"Em aberto em {label}\nTotal a pagar: {brl(total)} · {count} {noun}"
+    if total_only:
+        return heading, {"inline_keyboard": [[{
+            "text": "Ver despesas em aberto", "callback_data": f"expensepending:{period}:0{suffix}",
+        }]]}
+
+    page_size = 8
+    last_page = (len(rows) - 1) // page_size
+    page = min(page, last_page)
+    start = page * page_size
+    if last_page:
+        heading += f"\nPágina {page + 1} de {last_page + 1}"
+    details = "\n\n".join(expense_listing_line(row) for row in rows[start:start + page_size])
+    navigation = [
+        {"text": text, "callback_data": f"expensepending:{period}:{target}{suffix}"}
+        for text, target in (("Anterior", page - 1), ("Próxima", page + 1))
+        if 0 <= target <= last_page
+    ]
+    return f"{heading}\n\n{details}", {"inline_keyboard": [navigation] if navigation else []}
 
 
 def send_expenses_pdf(token, chat_id, user_id, month, *, category=None):
@@ -938,6 +994,40 @@ def process_message(token, bot_id, telegram_id, message):
 
     leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
     category_text = leading_period["request"] if leading_period else plain
+    pending = PENDING_REQUEST.fullmatch(category_text.removesuffix(" por favor"))
+    if pending:
+        scope = pending["scope"] or ""
+        if scope.startswith("para o mes de "):
+            scope = scope.removeprefix("para o mes ")
+        explicit_period = PENDING_PERIOD.fullmatch(scope)
+        trailing_period = explicit_period["period"] if explicit_period else None
+        category = None
+        if scope and not explicit_period:
+            category_match = PENDING_CATEGORY.fullmatch(scope)
+            if not category_match:
+                reply("Entendi que você quer ver o que falta pagar. Posso consultar um mês e, se quiser, filtrar por cartão ou categoria. Exemplo: “contas em aberto em dezembro”.")
+                return
+            name = re.sub(r"^categoria(?: de| da| do)? ", "", category_match["name"])
+            categories = repos.list_categories(user_id)
+            category = category_for_change(user_id, name, categories=categories)
+            if category is None and (match := LOOKUP_PERIOD_END.search(name)):
+                trailing_period = match["period"]
+                category = category_for_change(user_id, name[:match.start()].strip(), categories=categories)
+            if category is None:
+                reply("De qual cartão ou categoria você quer ver as despesas em aberto?")
+                return
+        try:
+            month = summary_month(now.date(), leading_period["period"] if leading_period else trailing_period)
+            if leading_period and trailing_period and month != summary_month(now.date(), trailing_period):
+                reply("Você mencionou dois meses. Qual deles devo consultar?")
+                return
+        except ValueError as error:
+            reply(str(error))
+            return
+        total_only = pending["topic"].startswith(("quanto ", "qual valor ", "qual o valor ", "valor ", "total "))
+        text, buttons = pending_panel(user_id, month, category=category, total_only=total_only)
+        reply(text, reply_markup=buttons)
+        return
     category_report = CATEGORY_REPORT.fullmatch(category_text.removesuffix(" por favor"))
     if category_report:
         name = re.sub(r"^categoria(?: de| do| da)?(?: |$)", "", category_report["category"])
@@ -1380,8 +1470,11 @@ def process_update(token, update):
         if action == "expensepdf":
             send_expenses_pdf(token, telegram_id, user_id, period, category=category)
             return
-        page = int(page_text or "0") if action == "expensepage" else None
-        text, keyboard = expense_panel(user_id, period, page=page, category=category)
+        if action == "expensepending":
+            text, keyboard = pending_panel(user_id, period, page=int(page_text or "0"), category=category)
+        else:
+            page = int(page_text or "0") if action == "expensepage" else None
+            text, keyboard = expense_panel(user_id, period, page=page, category=category)
         telegram_api(
             token, "editMessageText", chat_id=telegram_id, message_id=message["message_id"],
             text=text, reply_markup=keyboard,
