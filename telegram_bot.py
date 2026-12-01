@@ -107,12 +107,17 @@ CATEGORY_REPORT_PERIOD_START = re.compile(
 CATEGORY_REPORT = re.compile(
     rf"(?:{GREETING} )?(?:(?:eu )?(?:preciso|quero|queria|gostaria)(?: de)? )?"
     r"(?:(?:me )?(?:ver|mostra|mostrar|manda|mandar|da|traz|traga|consultar|buscar|listar|"
-    r"baixar|gerar|pode me mostrar) )?(?:(?:o|as|os|um|minhas|meus) )?"
-    r"(?P<topic>resumo(?: financeiro| d[ao]s? (?:despesas?|gastos?))?|"
+    r"consulta|baixar|gerar|pode me mostrar) )?(?:(?:o|as|os|um|minhas|meus) )?"
+    r"(?P<topic>resumo(?: financeiro| total| d[ao]s? (?:despesas?|gastos?))?|"
     r"(?:todas as )?despesas|gastos|(?:qual (?:e )?(?:o )?)?(?:valor(?: total)?|total)(?: d[ao] fatura)?|"
+    r"(?:qual (?:e )?(?:o )?)?(?:valor|total) d[ao]s? (?:despesas?|gastos?)|"
     r"fatura|quanto (?:eu )?gastei|quanto (?:ainda )?falta pagar|pdf(?: das despesas)?) "
     r"(?:(?:de|da|do|no|na|em|com|por) )?(?:meu |minha )?"
     r"(?P<category>(?:cartao|categoria)\b(?: .+)?|bb(?: .+)?|itau(?: .+)?|banco do brasil(?: .+)?)(?: por favor)?"
+)
+CARD_REPORT_REVERSED = re.compile(
+    r"(?P<card>cartao\b.+?) (?P<report>resumo(?: total| financeiro)?|valor total|total|despesas)"
+    r"(?P<period> .+)?"
 )
 PENDING_REQUEST = re.compile(
     rf"(?:{GREETING} )?(?:por favor )?(?:(?:eu )?(?:quero|preciso|queria|gostaria)(?: de)? )?"
@@ -199,6 +204,13 @@ SIMPLE_AMOUNT_CHANGE = re.compile(
 SIMPLE_DUE_CHANGE = re.compile(
     rf"{SIMPLE_CHANGE_PREFIX}(?:o\s+)?(?:vence|venc\.?|vencimento|dia do vencimento){SIMPLE_CHANGE_CONNECTOR}"
     rf"(?:dia\s+)?(?P<due>{telegram_ai.DATE_PATTERN}|[0-9]{{1,2}}|amanh[ãa]|hoje|ontem)[.!]?",
+    re.IGNORECASE,
+)
+COMBINED_DATE_CHANGE = re.compile(
+    rf"{SIMPLE_CHANGE_PREFIX}(?:a\s+)?(?:data (?:da )?compra|comprei|compra)"
+    rf"{SIMPLE_CHANGE_CONNECTOR}(?P<purchase>{telegram_ai.DATE_PATTERN})"
+    rf"(?:\s*[,;\n]\s*|\s+)(?:e\s+)?(?:o\s+)?(?:vence|venc\.?|vencimento)"
+    rf"{SIMPLE_CHANGE_CONNECTOR}(?P<due>{telegram_ai.DATE_PATTERN})[.!]?",
     re.IGNORECASE,
 )
 SIMPLE_NAME_CHANGE = re.compile(
@@ -996,10 +1008,11 @@ def process_message(token, bot_id, telegram_id, message):
         reply("Qual cartão você quer consultar neste mês?", reply_markup={"inline_keyboard": keyboard})
         return
 
-    def reply_local_query(*, pending_only=False):
+    def reply_local_query(*, pending_only=False, category_only=False):
         leading_period = CATEGORY_REPORT_PERIOD_START.fullmatch(plain)
         category_text = leading_period["request"] if leading_period else plain
-        pending = PENDING_REQUEST.fullmatch(category_text.removesuffix(" por favor"))
+        category_text = category_text.removesuffix(" por favor")
+        pending = None if category_only else PENDING_REQUEST.fullmatch(category_text)
         if pending:
             scope = pending["scope"] or ""
             if scope.startswith("para o mes de "):
@@ -1034,7 +1047,12 @@ def process_message(token, bot_id, telegram_id, message):
             return True
         if pending_only:
             return False
-        category_report = CATEGORY_REPORT.fullmatch(category_text.removesuffix(" por favor"))
+        if reversed_report := CARD_REPORT_REVERSED.fullmatch(category_text):
+            category_text = (
+                f"{reversed_report['report']} do {reversed_report['card']}"
+                f"{reversed_report['period'] or ''}"
+            )
+        category_report = CATEGORY_REPORT.fullmatch(category_text)
         if category_report:
             name = re.sub(r"^categoria(?: de| do| da)?(?: |$)", "", category_report["category"])
             if name == "cartao":
@@ -1066,6 +1084,8 @@ def process_message(token, bot_id, telegram_id, message):
                 text, buttons = expense_panel(user_id, month, page=page, category=category)
                 reply(text, reply_markup=buttons)
             return True
+        if category_only:
+            return False
         lookup = parse_expense_lookup(content)
         if lookup is not None:
             term, period = lookup
@@ -1235,9 +1255,14 @@ def process_message(token, bot_id, telegram_id, message):
 
     today = datetime.fromtimestamp(timestamp, LOCAL_ZONE).date()
 
+    date_change = COMBINED_DATE_CHANGE.fullmatch(content)
+
     def reply_local_write():
         clauses = EDIT_FIELD_SEPARATOR.split(content)
-        changes = [parse_revision_clause(clause.strip()) for clause in clauses]
+        changes = (
+            [("purchase", date_change["purchase"], None), ("due", date_change["due"], None)]
+            if date_change else [parse_revision_clause(clause.strip()) for clause in clauses]
+        )
         if changes[0] and (changes[0][0] != "card" or not re.search(r"\d", clauses[0])):
             original = revision_target()
             if original is None:
@@ -1302,6 +1327,8 @@ def process_message(token, bot_id, telegram_id, message):
         return
 
     intent = result.get("intent")
+    if date_change and reply_local_write():
+        return
     if intent in {"unsupported", "clarify", "help", "expense", "revise"} and reply_local_query():
         return
     if intent == "clarify" and result.get("missing") != "scope" and reply_local_write():
@@ -1352,12 +1379,13 @@ def process_message(token, bot_id, telegram_id, message):
             return
         periods = list(dict.fromkeys(match.group() for match in MONTH_MENTION.finditer(period_text)))
         model_period = result.get("period")
-        if len(periods) > 1 or (not periods and model_period == "explicit"):
-            reply("Qual mês você quer consultar? Por exemplo, “contas em aberto em dezembro”.")
+        if len(periods) > 1:
+            reply("Você mencionou dois meses. Qual deles devo consultar?")
             return
-        if not periods and model_period not in AI_RELATIVE_PERIODS and intent != "pending_expenses":
-            if not reply_local_query():
-                reply(CLARIFICATIONS["period"])
+        if not periods and model_period == "explicit" and reply_local_query(category_only=True):
+            return
+        if not periods and model_period == "explicit":
+            reply("Qual mês você quer consultar? Por exemplo, “contas em aberto em dezembro”.")
             return
         period = periods[0] if periods else AI_RELATIVE_PERIODS.get(model_period)
         try:
@@ -1377,6 +1405,8 @@ def process_message(token, bot_id, telegram_id, message):
             reply(text, reply_markup=buttons)
         return
     if intent == "search_expenses":
+        if reply_local_query(category_only=True):
+            return
         indexes = result.get("search_tokens")
         try:
             term = telegram_ai.text_at(tokens, indexes)
